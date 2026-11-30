@@ -98,6 +98,7 @@ class Trainer:
         self.resume_run_id = None
         self.start_epoch = 1
         self.resume_ckpt = args.resume_ckpt
+        self.init_only = args.init_only
         self.gene_list = read_gene_list(args.gene_csv)
 
         self._load_data(args.data_path)
@@ -211,6 +212,16 @@ class Trainer:
            "mask_probability": self.MASK_PROBABILITY,
            "seed": seed
         })
+
+        if self.init_only:
+            # Checkpoint of the model as initialised, before any optimisation step ("epoch 0").
+            # Same format, naming and MLflow logging as the best-by-val checkpoints of validate().
+            run_id = mlflow.active_run().info.run_id
+            ckpt_file = save_ckpt(0, self.model, self.optimizer, self.scheduler, self.best_val_loss, "best_model", f"./checkpoints/{run_id}", self.model_args)
+            mlflow.log_artifact(ckpt_file, artifact_path="checkpoints")
+            mlflow.end_run()
+            logging.info(f"--init_only: saved the untrained model to {ckpt_file} ({run_id=}), no training done")
+            return
 
         for epoch in tqdm(range(self.start_epoch, self.MAX_EPOCHS + 1), desc='Epochs'):
             
@@ -380,6 +391,7 @@ if __name__ == "__main__":
     parser.add_argument('--resume_ckpt', type=str, default=None, help="Path to checkpoint to resume training from")
     parser.add_argument('--resume_mode', choices=['same','new'], default='new', help="Whether to continue logging in the same MLflow run or start a new one")
     parser.add_argument('--binning_style', type=str, choices=['quantile', 'default'], default='default', help="Binning style for expression values")
+    parser.add_argument('--init_only', action='store_true', default=False, help="Save the freshly initialised (untrained) model as checkpoint best_model_0.pth, logged like a pretraining checkpoint, and exit without training")
 
     args = parser.parse_args()
     main(args)
