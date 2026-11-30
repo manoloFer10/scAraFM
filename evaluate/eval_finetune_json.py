@@ -6,6 +6,11 @@ scripts under `figures/` is kept here:
       VARIANT_DISPLAY, METRIC_DISPLAY
     - functions: find_json_files, parse_model_info, load_and_process_json,
       load_all_results, get_grouped_datasets
+
+Error bars: every ``<metric>_ci95`` is a 95% CI half-width from N_BOOTSTRAP bootstrap
+resamples of the test cells (CI95_Z x the standard deviation of the resampled metric
+values, see ``bootstrap_metrics``). A dataset evaluated leave-one-replicate-out has one
+JSON per held-out replicate; ``load_all_results`` averages them (``average_folds``).
 """
 
 import glob
@@ -61,6 +66,9 @@ METRIC_DISPLAY = {
     "aucroc": "AUROC",
 }
 
+N_BOOTSTRAP = 2000  
+CI95_Z = 1.96     
+
 
 def find_json_files(results_dir: str) -> list:
     """Recursively find all experiment_results*.json files."""
@@ -68,8 +76,66 @@ def find_json_files(results_dir: str) -> list:
     return sorted(glob.glob(pattern, recursive=True))
 
 
-def compute_metrics(y_true: list, y_pred: list, n_bootstrap: int = 100, random_state: int = 42) -> dict:
-    """Compute classification metrics (accuracy, F1, AUROC) with bootstrap std."""
+def bootstrap_metrics(y_true: list, y_pred: list, n_bootstrap: int = N_BOOTSTRAP, random_state: int = 42) -> dict:
+    """Metric values over ``n_bootstrap`` bootstrap resamples of the test cells.
+
+    Each resample draws ``len(y_true)`` cells with replacement. Predictions are hard labels,
+    so every metric is a function of the confusion matrix, and resampling the cells is the
+    same as drawing the confusion-matrix counts from a multinomial. Metrics follow the
+    conventions of the point estimates in :func:`compute_metrics`: classes absent from a
+    resample are left out, and AUROC (one-vs-rest, macro) is NaN when a class has no true
+    cells in the resample.
+
+    Returns ``{metric: array of n_bootstrap values}``.
+    """
+    y_true = np.asarray(y_true)
+    y_pred = np.asarray(y_pred)
+    n = len(y_true)
+    classes, codes = np.unique(np.concatenate([y_true, y_pred]), return_inverse=True)
+    k = len(classes)
+    counts = np.bincount(codes[:n] * k + codes[n:], minlength=k * k)
+
+    rng = np.random.RandomState(random_state)
+    cm = rng.multinomial(n, counts / n, size=n_bootstrap).reshape(n_bootstrap, k, k).astype(float)
+
+    tp = np.einsum("bii->bi", cm)
+    support = cm.sum(axis=2)    # true cells per class
+    predicted = cm.sum(axis=1)  # predicted cells per class
+    present = (support + predicted) > 0
+
+    with np.errstate(divide="ignore", invalid="ignore"):
+        f1 = np.where(present, 2 * tp / (support + predicted), 0.0)
+        # AUROC of a hard prediction = (sensitivity + specificity) / 2, per class.
+        auc = (tp / support + (n - support - predicted + tp) / (n - support)) / 2
+        aucroc = np.where(present, auc, 0.0).sum(axis=1) / present.sum(axis=1)
+
+    return {
+        "accuracy": tp.sum(axis=1) / n,
+        "f1_macro": f1.sum(axis=1) / present.sum(axis=1),
+        "f1_weighted": (support * f1).sum(axis=1) / n,
+        "aucroc": aucroc,
+    }
+
+
+def _bootstrap_std(values: np.ndarray) -> float:
+    """Standard deviation of a bag of bootstrap metric values (NaN resamples ignored)."""
+    values = np.asarray(values, dtype=float)
+    return float(np.nanstd(values, ddof=1)) if np.isfinite(values).sum() > 1 else np.nan
+
+
+def compute_metrics(
+    y_true: list,
+    y_pred: list,
+    n_bootstrap: int = N_BOOTSTRAP,
+    random_state: int = 42,
+    keep_bootstrap: bool = False,
+) -> dict:
+    """Compute classification metrics (accuracy, F1, AUROC) with bootstrap error estimates.
+
+    For each metric, ``<metric>_std`` is the standard deviation over the bootstrap resamples
+    of :func:`bootstrap_metrics` and ``<metric>_ci95`` the 95% CI half-width (CI95_Z x std).
+    With ``keep_bootstrap`` the resampled values are returned too, as ``<metric>_boot``.
+    """
     y_true = np.array(y_true)
     y_pred = np.array(y_pred)
 
@@ -77,49 +143,11 @@ def compute_metrics(y_true: list, y_pred: list, n_bootstrap: int = 100, random_s
         print(f"  Warning: Length mismatch - y_true={len(y_true)}, y_pred={len(y_pred)}. Skipping.")
         return None
 
-    n_samples = len(y_true) // n_bootstrap
-    rng = np.random.RandomState(random_state)
-
-    successes = (y_true == y_pred).astype(int)
-    accuracy = float(np.mean(successes))
-    accuracy_std = float(np.std(successes, ddof=1) / np.sqrt(n_samples))
-
     metrics = {
-        "accuracy": accuracy,
-        "accuracy_std": accuracy_std,
+        "accuracy": float(np.mean(y_true == y_pred)),
         "f1_macro": f1_score(y_true, y_pred, average="macro", zero_division=0),
         "f1_weighted": f1_score(y_true, y_pred, average="weighted", zero_division=0),
     }
-
-    f1_macro_samples = []
-    f1_weighted_samples = []
-    aucroc_samples = []
-
-    for _ in range(n_bootstrap):
-        indices = rng.choice(len(y_true), size=n_samples, replace=True)
-        y_true_boot = y_true[indices]
-        y_pred_boot = y_pred[indices]
-
-        f1_macro_samples.append(f1_score(y_true_boot, y_pred_boot, average="macro", zero_division=0))
-        f1_weighted_samples.append(f1_score(y_true_boot, y_pred_boot, average="weighted", zero_division=0))
-
-        try:
-            classes = np.unique(np.concatenate([y_true_boot, y_pred_boot]))
-            if len(classes) == 2:
-                aucroc_samples.append(roc_auc_score(y_true_boot, y_pred_boot))
-            elif len(classes) > 2:
-                y_true_bin = label_binarize(y_true_boot, classes=classes)
-                y_pred_bin = label_binarize(y_pred_boot, classes=classes)
-                aucroc_samples.append(
-                    roc_auc_score(y_true_bin, y_pred_bin, average="macro", multi_class="ovr")
-                )
-            else:
-                aucroc_samples.append(np.nan)
-        except Exception:
-            aucroc_samples.append(np.nan)
-
-    metrics["f1_macro_std"] = float(np.nanstd(f1_macro_samples, ddof=1))
-    metrics["f1_weighted_std"] = float(np.nanstd(f1_weighted_samples, ddof=1))
 
     try:
         classes = np.unique(np.concatenate([y_true, y_pred]))
@@ -136,7 +164,11 @@ def compute_metrics(y_true: list, y_pred: list, n_bootstrap: int = 100, random_s
     except Exception:
         metrics["aucroc"] = np.nan
 
-    metrics["aucroc_std"] = float(np.nanstd(aucroc_samples, ddof=1)) if aucroc_samples else np.nan
+    for name, values in bootstrap_metrics(y_true, y_pred, n_bootstrap, random_state).items():
+        metrics[f"{name}_std"] = _bootstrap_std(values)
+        metrics[f"{name}_ci95"] = CI95_Z * metrics[f"{name}_std"]
+        if keep_bootstrap:
+            metrics[f"{name}_boot"] = values
 
     return metrics
 
@@ -196,12 +228,17 @@ def parse_model_info(battery_name: str, model_name: str) -> dict:
     return info
 
 
-def load_and_process_json(json_path: str, hide_pca: bool = False, n_bootstrap: int = 10) -> pd.DataFrame:
+def load_and_process_json(
+    json_path: str,
+    hide_pca: bool = False,
+    n_bootstrap: int = N_BOOTSTRAP,
+    keep_bootstrap: bool = False,
+) -> pd.DataFrame:
     """Load a single experiment_results*.json and compute per-model metrics.
 
-    ``n_bootstrap`` controls the number of bootstrap resamples used to estimate the
-    per-metric standard deviation (the ``*_std`` columns, e.g. the ``±std`` shown in the
-    heatmap cells).
+    ``n_bootstrap`` controls the number of bootstrap resamples behind the per-metric error
+    columns (``*_std`` and ``*_ci95``, e.g. the ``±`` shown in the heatmap cells).
+    ``keep_bootstrap`` also keeps the resampled values (``*_boot`` columns).
     """
     with open(json_path, "r") as f:
         data = json.load(f)
@@ -236,7 +273,7 @@ def load_and_process_json(json_path: str, hide_pca: bool = False, n_bootstrap: i
                 if model_info["model_family"] is None:
                     continue
 
-                metrics = compute_metrics(y_true, y_pred, n_bootstrap=n_bootstrap)
+                metrics = compute_metrics(y_true, y_pred, n_bootstrap=n_bootstrap, keep_bootstrap=keep_bootstrap)
                 if metrics is None:
                     continue
 
@@ -247,29 +284,88 @@ def load_and_process_json(json_path: str, hide_pca: bool = False, n_bootstrap: i
                     "input_type": model_info["input_type"],
                     "variant": model_info["variant"],
                     "full_method": f"{model_info['model_family']}_{model_info['variant']}",
+                    "n_folds": 1,
                     **metrics,
                 })
 
     return pd.DataFrame(records)
 
 
-def load_all_results(json_files: list, hide_pca: bool = False, n_bootstrap: int = 10) -> pd.DataFrame:
+def average_folds(fold_dfs: list) -> pd.DataFrame:
+    """Combine the per-fold tables of one dataset evaluated leave-one-replicate-out.
+
+    ``fold_dfs`` holds one table per held-out replicate (:func:`load_and_process_json` with
+    ``keep_bootstrap=True``). Folds are matched by train count. The largest train count of a
+    fold is its ``ALL`` run, whose size depends on the held-out replicate: the ``ALL`` runs
+    are matched with each other and reported at the mean of their sizes (a largest count that
+    another fold also ran is an ordinary train count). For each model the metric is the mean
+    of the fold values, and its error is taken over the full bag of bootstrap values of those
+    folds (``<metric>_std`` = std of the bag, ``<metric>_ci95`` = CI95_Z x std). A train
+    count that does not fit in every fold is reported from the folds that ran it; ``n_folds``
+    gives the number of folds behind each row.
+    """
+    counts = [set(df["train_count"]) for df in fold_dfs]
+    folds = []
+    for fold, df in enumerate(fold_dfs):
+        df = df.copy()
+        df["_fold"] = fold
+        largest = df["train_count"].max()
+        shared = any(largest in other for i, other in enumerate(counts) if i != fold)
+        df["_level"] = df["train_count"] if shared else df["train_count"].where(df["train_count"] != largest, -1)
+        folds.append(df)
+    folds = pd.concat(folds, ignore_index=True)
+
+    boot_cols = [c for c in folds.columns if c.endswith("_boot")]
+    rows = []
+    for _, group in folds.groupby(["_level", "full_method"], sort=False):
+        row = group.iloc[0].drop(["_fold", "_level"]).to_dict()
+        row["train_count"] = int(round(group["train_count"].mean()))
+        row["n_folds"] = int(group["_fold"].nunique())
+        for boot_col in boot_cols:
+            metric = boot_col[: -len("_boot")]
+            bag = np.concatenate(list(group[boot_col]))
+            row[metric] = float(np.mean(group[metric].to_numpy(dtype=float)))
+            row[f"{metric}_std"] = _bootstrap_std(bag)
+            row[f"{metric}_ci95"] = CI95_Z * row[f"{metric}_std"]
+            row[boot_col] = bag
+        rows.append(row)
+
+    result = pd.DataFrame(rows)
+    partial = result[result["n_folds"] < len(fold_dfs)]
+    for train_count, n_folds in partial.groupby("train_count")["n_folds"].max().items():
+        print(f"  train_count={train_count}: reported from {n_folds} of {len(fold_dfs)} folds")
+    return result
+
+
+def load_all_results(json_files: list, hide_pca: bool = False, n_bootstrap: int = N_BOOTSTRAP) -> pd.DataFrame:
     """Load and concatenate multiple experiment_results*.json files.
 
     ``n_bootstrap`` is forwarded to :func:`load_and_process_json` to control the bootstrap
-    resampling used for the ``*_std`` columns.
+    resampling used for the ``*_std`` / ``*_ci95`` columns. Several JSON files with the same
+    dataset id are the folds of a leave-one-replicate-out evaluation (one file per held-out
+    replicate) and are combined with :func:`average_folds`.
     """
-    all_dfs = []
+    dfs_by_dataset = defaultdict(list)
     for json_file in json_files:
         print(f"Loading: {json_file}")
-        df = load_and_process_json(json_file, hide_pca=hide_pca, n_bootstrap=n_bootstrap)
+        df = load_and_process_json(json_file, hide_pca=hide_pca, n_bootstrap=n_bootstrap, keep_bootstrap=True)
         if not df.empty:
-            all_dfs.append(df)
+            dfs_by_dataset[df["dataset_id"].iloc[0]].append(df)
             print(f"  Found {len(df)} records across {df['train_count'].nunique()} train counts")
 
-    if not all_dfs:
+    if not dfs_by_dataset:
         return pd.DataFrame()
-    return pd.concat(all_dfs, ignore_index=True)
+
+    all_dfs = []
+    for dataset_id, dfs in dfs_by_dataset.items():
+        if len(dfs) > 1:
+            print(f"Averaging {len(dfs)} leave-one-replicate-out folds for {dataset_id}")
+            all_dfs.append(average_folds(dfs))
+        else:
+            all_dfs.append(dfs[0])
+
+    results = pd.concat(all_dfs, ignore_index=True)
+    return results.drop(columns=[c for c in results.columns if c.endswith("_boot")])
 
 
 def get_grouped_datasets(datasets: list, dataset_groups: dict, include_empty_groups: bool = True) -> list:
