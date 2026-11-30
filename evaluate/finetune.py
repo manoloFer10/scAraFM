@@ -69,11 +69,15 @@ def split_data(X, y, train_count, test_size=0.2, seed=42, is_all=False):
     return X_train, X_val, X_test, y_train, y_val, y_test
 
 
-def split_data_replicate(X, y, metadata, train_count, seed=42, is_all=False):
-    replicates = metadata['Repeat'].unique()
-    test_replicate = replicates[0]  # Choose the first replicate as test
-    
-    mask_test = metadata['Repeat'] == test_replicate
+def split_data_replicate(X, y, metadata, train_count, seed=42, is_all=False, test_replicate=None):
+    replicates = metadata['Repeat'].astype(str).unique()
+    if test_replicate is None:
+        test_replicate = replicates[0]  # Default: choose the first replicate as test
+    elif str(test_replicate) not in replicates:
+        raise ValueError(f"test_replicate='{test_replicate}' not found in 'Repeat' (available: {list(replicates)}).")
+    print(f"Replicate split: holding out replicate '{test_replicate}' as test (replicates: {list(replicates)}).")
+
+    mask_test = (metadata['Repeat'].astype(str) == str(test_replicate)).values
     X_test = X[mask_test]
     y_test = y[mask_test]
 
@@ -311,7 +315,7 @@ def subset_genes_memmap(source_mmap, gene_indices, cache_dir='cache'):
 
 def run_pipeline(scbert_model, dataset_path, dataset_id, data_dict, results_dir, batch_size = 16, parent_run=None, device="cuda",
                  lr_frozen=1e-3, lr_finetune_head=1e-3, lr_finetune_all=1e-4, lr_full=1e-4, train_count=None, seed=42, do_grid_search_cv=False, is_all=False,
-                 split_strategy='random'):
+                 split_strategy='random', test_replicate=None):
     
     temp_files_to_cleanup = []
     pipeline_start_time = time.time()
@@ -432,7 +436,7 @@ def run_pipeline(scbert_model, dataset_path, dataset_id, data_dict, results_dir,
                 raise ValueError("split_strategy='replicate' requires a 'Repeat' column in dataset metadata.")
             train_idx_b, val_idx_b, test_idx_b, y_train, y_val, y_test = split_data_replicate(
                 X=indices_for_split[:, None], y=y_balanced, metadata=metadata_balanced,
-                train_count=train_count, seed=seed, is_all=is_all,
+                train_count=train_count, seed=seed, is_all=is_all, test_replicate=test_replicate,
             )
         else:
             train_idx_b, val_idx_b, test_idx_b, y_train, y_val, y_test = split_data(
@@ -551,21 +555,21 @@ def run_pipeline(scbert_model, dataset_path, dataset_id, data_dict, results_dir,
     del battery_raw
     gc.collect()
 
-    # # 2. Train CLS battery
-    # start = time.time()
-    # battery_embeddings_cls = ModelBattery(X_train_emb_cls, y_train, mode='cls', do_grid_search_cv=do_grid_search_cv, random_state=seed)
-    # results_embeddings_cls = battery_embeddings_cls.predict(X_test_emb_cls)
-    # probas_embeddings_cls = battery_embeddings_cls.predict_proba(X_test_emb_cls)
-    # #battery_embeddings_cls.test_samples = X_test_emb_cls
-    # battery_embeddings_cls.test_labels = y_test_emb
-    # end = time.time()
-    # logger.info(f"Battery embeddings cls took {end - start:.2f} seconds.")
-    # upload_battery_results(results_embeddings_cls, probas_embeddings_cls, y_test_emb, dataset_id, parent_run, params, mode='cls')
+    # 2. Train CLS battery
+    start = time.time()
+    battery_embeddings_cls = ModelBattery(X_train_emb_cls, y_train, mode='cls', do_grid_search_cv=do_grid_search_cv, random_state=seed)
+    results_embeddings_cls = battery_embeddings_cls.predict(X_test_emb_cls)
+    probas_embeddings_cls = battery_embeddings_cls.predict_proba(X_test_emb_cls)
+    #battery_embeddings_cls.test_samples = X_test_emb_cls
+    battery_embeddings_cls.test_labels = y_test_emb
+    end = time.time()
+    logger.info(f"Battery embeddings cls took {end - start:.2f} seconds.")
+    upload_battery_results(results_embeddings_cls, probas_embeddings_cls, y_test_emb, dataset_id, parent_run, params, mode='cls')
     
-    # # SAVE AND RELEASE CLS
-    # battery_embeddings_cls.save(os.path.join(save_dir, f"battery_embeddings_cls.joblib"))
-    # del battery_embeddings_cls
-    # gc.collect()
+    # SAVE AND RELEASE CLS
+    battery_embeddings_cls.save(os.path.join(save_dir, f"battery_embeddings_cls.joblib"))
+    del battery_embeddings_cls
+    gc.collect()
 
     # 3. Train Per Gene battery
     start = time.time()
@@ -682,6 +686,10 @@ if __name__ == "__main__":
     parser.add_argument("--split_strategy", choices=["random", "replicate"], default="random",
                         help="How to build the train/val/test split when no separate test set is provided. "
                              "'replicate' requires a 'Repeat' column in the h5ad obs metadata.")
+    parser.add_argument("--test_replicate", type=str, default=None,
+                        help="With --split_strategy replicate: id (value of the 'Repeat' column) of the replicate held out "
+                             "as test; the other replicates form the train/val pool. Defaults to the first replicate. "
+                             "Call once per replicate id for a leave-one-replicate-out evaluation.")
     parser.add_argument("--model_style", required=True, help = "What base model is used for finetuning (just for exp name). Eg: from_normal, from_stressed, from_combined, etc.")
     parser.add_argument("--n_genes", type = int, default = 4000)
     parser.add_argument("--lr_frozen", type=float, default=1e-3)
@@ -782,6 +790,7 @@ if __name__ == "__main__":
                 do_grid_search_cv=args.do_grid_search_cv,
                 results_dir=args.results_dir,
                 split_strategy=args.split_strategy,
+                test_replicate=args.test_replicate,
             )
         except ValueError as e:
             if "remain after test split" in str(e):
