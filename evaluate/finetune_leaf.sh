@@ -41,34 +41,43 @@ do
     done
 done
 
-# ============ REPLICATE SPLIT ============
+# ============ REPLICATE SPLIT (leave-one-replicate-out) ============
+# Datasets with a 'Repeat' column in obs. One run per replicate id: that replicate is
+# held out as test (--test_replicate) and the remaining replicates form the train/val pool.
 
 TRAIN_IDS="GSE273033"
 
 for TRAIN_DATASET_ID in $TRAIN_IDS
 do
     TRAIN_DATASET_PATH="${DATA_DIR}/${TRAIN_DATASET_ID}_subset.h5ad"
-    echo "Fine-tuning Leaf model on dataset $TRAIN_DATASET_ID (random split)"
-    for COUNT in 1000 5000 10000 20000 ALL
+    REPLICATES=$(python -c "import sys, anndata; print(' '.join(sorted(anndata.read_h5ad(sys.argv[1], backed='r').obs['Repeat'].astype(str).unique())))" "$TRAIN_DATASET_PATH")
+    N_REPLICATES=$(echo $REPLICATES | wc -w)
+    echo "Dataset $TRAIN_DATASET_ID has $N_REPLICATES replicates: $REPLICATES"
+    for TEST_REPLICATE in $REPLICATES
     do
-        echo "... with train_count=$COUNT"
-        python -m evaluate.finetune \
-            --dataset_path $TRAIN_DATASET_PATH \
-            --dataset_id $TRAIN_DATASET_ID \
-            --ckpt_path $CKPT_PATH \
-            --split_strategy replicate \
-            --lr_frozen 1e-3 \
-            --lr_finetune_head 1e-4 \
-            --lr_finetune_all 1e-5 \
-            --lr_full 1e-4 \
-            --model_style Leaf_${TRAIN_DATASET_ID}_replicate \
-            --train_count $COUNT \
-            --n_genes $GENE_NUM \
-            --gene_csv $GENE_CSV \
-            --tissue Leaf \
-            --seed 42 \
-            --do_grid_search_cv \
-            --results_dir "results/leaf/${TRAIN_DATASET_ID}_replicate"
+        echo "Fine-tuning Leaf model on dataset $TRAIN_DATASET_ID (replicate split, test replicate $TEST_REPLICATE)"
+        for COUNT in 1000 5000 10000 ALL  # 20000 does not fit in every fold
+        do
+            echo "... with train_count=$COUNT"
+            python -m evaluate.finetune \
+                --dataset_path $TRAIN_DATASET_PATH \
+                --dataset_id $TRAIN_DATASET_ID \
+                --ckpt_path $CKPT_PATH \
+                --split_strategy replicate \
+                --test_replicate $TEST_REPLICATE \
+                --lr_frozen 1e-3 \
+                --lr_finetune_head 1e-4 \
+                --lr_finetune_all 1e-5 \
+                --lr_full 1e-4 \
+                --model_style Leaf_${TRAIN_DATASET_ID}_replicate \
+                --train_count $COUNT \
+                --n_genes $GENE_NUM \
+                --gene_csv $GENE_CSV \
+                --tissue Leaf \
+                --seed 42 \
+                --do_grid_search_cv \
+                --results_dir "results/leaf/${TRAIN_DATASET_ID}_replicate/test_${TEST_REPLICATE}"
+        done
     done
 done
 
@@ -157,10 +166,14 @@ python -m evaluate.extract_results \
     --results_dir results/leaf/GSE273033 \
     --output_path results/GSE_RANDOM_SPLIT/GSE273033/experiment_results.json
 
-# Replicate split for GSE273033 -> dataset_id "GSE273033" -> Replicate Split group
-python -m evaluate.extract_results \
-    --results_dir results/leaf/GSE273033_replicate \
-    --output_path results/final_leaf/GSE273033/experiment_results.json
+# Replicate split for GSE273033: one JSON per held-out replicate, all with dataset_id
+# "GSE273033" (parsed from the filename) -> Replicate Split group. The figure scripts
+# average the folds (evaluate.eval_finetune_json.load_all_results).
+for FOLD_DIR in results/leaf/GSE273033_replicate/test_*; do
+    python -m evaluate.extract_results \
+        --results_dir "$FOLD_DIR" \
+        --output_path "results/final_leaf/GSE273033/$(basename "$FOLD_DIR")/experiment_results_GSE273033.json"
+done
 
 # Cross-experiment runs -> dataset_id parsed from "experiment_results_<train>_to_<test>.json"
 python -m evaluate.extract_results \
