@@ -11,8 +11,8 @@ The "bootstrapping" matches :mod:`figures.create_3panel_figure`: results are loa
 with ``n_bootstrap`` forwarded through
 :func:`evaluate.eval_finetune_json.load_all_results` →
 :func:`evaluate.eval_finetune_json.compute_metrics`, which populates the
-``<metric>_std`` columns. Those stds are drawn as error bars on each point, so the
-shaded uncertainty is bootstrap-resampled rather than coming from raw fold spread.
+``<metric>_ci95`` columns (95% CI half-widths). Those are drawn as error bars on each
+point, so the uncertainty is bootstrap-resampled over the test cells.
 
 Run from the repo root so the `evaluate` and `figures` packages are importable:
     python -m figures.create_subplot_matrix_figure --help
@@ -40,6 +40,7 @@ from evaluate.eval_finetune_json import (  # noqa: E402
     GROUP_ORDER,
     METRIC_DISPLAY,
     MODEL_FAMILY_DISPLAY,
+    N_BOOTSTRAP,
     VARIANT_DISPLAY,
     find_json_files,
     get_grouped_datasets,
@@ -109,8 +110,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument(
         "--n-bootstrap",
         type=int,
-        default=10,
-        help="Number of bootstrap resamples per model (drives the <metric>_std error bars)",
+        default=N_BOOTSTRAP,
+        help="Number of bootstrap resamples per model (drives the <metric>_ci95 error bars)",
     )
     p.add_argument(
         "--no-groups",
@@ -138,18 +139,84 @@ def parse_args() -> argparse.Namespace:
     return p.parse_args()
 
 
+def draw_group_brackets(fig, axes, group_start_rows: dict, group_end_rows: dict) -> None:
+    """Draw one labelled side bracket per split-type group, spanning its rows of ``axes``.
+
+    ``group_start_rows`` / ``group_end_rows`` map a group name to its first / last row index.
+    Call after the layout is final (``tight_layout`` + ``fig.canvas.draw()``).
+    """
+    for group in GROUP_ORDER:
+        if group not in group_start_rows:
+            continue
+
+        start_row = group_start_rows[group]
+        end_row = group_end_rows[group]
+        bbox_top = axes[start_row, 0].get_position()
+        bbox_bottom = axes[end_row, 0].get_position()
+
+        y_top = bbox_top.y1
+        y_bottom = bbox_bottom.y0
+        mid_y = (y_top + y_bottom) / 2
+        bracket_x = 0.02
+        text_x = 0.01
+        cap_length = 0.008
+        color = GROUP_COLORS.get(group, "#666666")
+
+        fig.add_artist(
+            plt.Line2D(
+                [bracket_x, bracket_x],
+                [y_bottom, y_top],
+                transform=fig.transFigure,
+                color=color,
+                linewidth=3,
+                solid_capstyle="round",
+            )
+        )
+        fig.add_artist(
+            plt.Line2D(
+                [bracket_x, bracket_x + cap_length],
+                [y_top, y_top],
+                transform=fig.transFigure,
+                color=color,
+                linewidth=3,
+                solid_capstyle="round",
+            )
+        )
+        fig.add_artist(
+            plt.Line2D(
+                [bracket_x, bracket_x + cap_length],
+                [y_bottom, y_bottom],
+                transform=fig.transFigure,
+                color=color,
+                linewidth=3,
+                solid_capstyle="round",
+            )
+        )
+        fig.text(
+            text_x,
+            mid_y,
+            group,
+            fontsize=10,
+            fontweight="bold",
+            rotation=90,
+            va="center",
+            ha="center",
+            color=color,
+        )
+
+
 def create_subplot_matrix(
     results_df,
     metric: str,
     outdir: Path,
     dataset_groups: dict | None = None,
     figsize_per_subplot: tuple = (4, 3.5),
-    n_bootstrap: int = 10,
+    n_bootstrap: int = N_BOOTSTRAP,
     dpi: int = 150,
 ) -> Path | None:
     """Subplot matrix of metric-vs-train_count, one cell per (dataset, model family).
 
-    ``<metric>_std`` columns (bootstrap-resampled upstream via ``n_bootstrap``) are
+    ``<metric>_ci95`` columns (bootstrap-resampled upstream via ``n_bootstrap``) are
     drawn as error bars. ``n_bootstrap`` is accepted only so it can be recorded in the
     output filename; the actual resampling happens at load time.
     """
@@ -278,7 +345,7 @@ def create_subplot_matrix(
 
                 color = VARIANT_COLORS.get(variant, "#666666")
                 marker = VARIANT_MARKERS.get(variant, "x")
-                std_col = f"{metric}_std"
+                std_col = f"{metric}_ci95"
                 has_std = std_col in var_data.columns and not var_data[std_col].isna().all()
 
                 if has_std:
@@ -330,64 +397,7 @@ def create_subplot_matrix(
         plt.tight_layout(rect=[0.08, 0.05, 1, 0.95])
         fig.canvas.draw()
 
-        for group in GROUP_ORDER:
-            if group not in group_start_rows:
-                continue
-
-            start_row = group_start_rows[group]
-            end_row = group_end_rows[group]
-            bbox_top = axes[start_row, 0].get_position()
-            bbox_bottom = axes[end_row, 0].get_position()
-
-            y_top = bbox_top.y1
-            y_bottom = bbox_bottom.y0
-            mid_y = (y_top + y_bottom) / 2
-            bracket_x = 0.02
-            text_x = 0.01
-            cap_length = 0.008
-            color = GROUP_COLORS.get(group, "#666666")
-
-            fig.add_artist(
-                plt.Line2D(
-                    [bracket_x, bracket_x],
-                    [y_bottom, y_top],
-                    transform=fig.transFigure,
-                    color=color,
-                    linewidth=3,
-                    solid_capstyle="round",
-                )
-            )
-            fig.add_artist(
-                plt.Line2D(
-                    [bracket_x, bracket_x + cap_length],
-                    [y_top, y_top],
-                    transform=fig.transFigure,
-                    color=color,
-                    linewidth=3,
-                    solid_capstyle="round",
-                )
-            )
-            fig.add_artist(
-                plt.Line2D(
-                    [bracket_x, bracket_x + cap_length],
-                    [y_bottom, y_bottom],
-                    transform=fig.transFigure,
-                    color=color,
-                    linewidth=3,
-                    solid_capstyle="round",
-                )
-            )
-            fig.text(
-                text_x,
-                mid_y,
-                group,
-                fontsize=10,
-                fontweight="bold",
-                rotation=90,
-                va="center",
-                ha="center",
-                color=color,
-            )
+        draw_group_brackets(fig, axes, group_start_rows, group_end_rows)
     else:
         plt.tight_layout(rect=[0, 0.05, 1, 0.95])
 
@@ -442,7 +452,7 @@ def main() -> None:
         raise FileNotFoundError(f"No experiment_results*.json files under {results_dir}")
 
     # Bootstrapping enters here: n_bootstrap is forwarded to compute_metrics so the
-    # <metric>_std columns are bootstrap-resampled (same path as create_3panel_figure).
+    # <metric>_ci95 columns are bootstrap-resampled (same path as create_3panel_figure).
     results_df = load_all_results(json_files, hide_pca=False, n_bootstrap=args.n_bootstrap)
     if results_df.empty:
         raise RuntimeError(f"No valid rows loaded from JSON files under {results_dir}")

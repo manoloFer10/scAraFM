@@ -36,6 +36,7 @@ from evaluate.eval_finetune_json import (  # noqa: E402
     GROUP_ORDER,
     METRIC_DISPLAY,
     MODEL_FAMILY_DISPLAY,
+    N_BOOTSTRAP,
     VARIANT_DISPLAY,
     find_json_files,
     get_grouped_datasets,
@@ -107,8 +108,9 @@ def parse_args() -> argparse.Namespace:
     p.add_argument(
         "--replicate-json-path",
         type=str,
-        default="results/final_leaf/GSE273033/experiment_results.json",
-        help="Replicate-split JSON path for GSE273033",
+        default="results/final_leaf/GSE273033",
+        help="Replicate-split results for GSE273033: a JSON, or a directory with one JSON per "
+             "held-out replicate (leave-one-replicate-out)",
     )
     p.add_argument(
         "--cross-json-path",
@@ -149,7 +151,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument(
         "--panel-b-bootstrap",
         type=int,
-        default=10,
+        default=N_BOOTSTRAP,
         help="Number of bootstrap resamples per model for panel b violins",
     )
     p.add_argument("--dpi", type=int, default=300, help="Figure resolution")
@@ -219,12 +221,12 @@ def append_random_split_full_dataset(
     results_df: pd.DataFrame,
     random_json_path: Path,
     alias_dataset_id: str = "GSE273033_random",
-    n_bootstrap: int = 10,
+    n_bootstrap: int = N_BOOTSTRAP,
 ) -> pd.DataFrame:
     """Append all train-count rows for random-split GSE273033 as a distinct dataset id.
 
     ``n_bootstrap`` is forwarded to :func:`load_and_process_json` so the appended rows'
-    ``*_std`` columns use the same bootstrap resampling as the rest of the table.
+    ``*_std`` / ``*_ci95`` columns use the same bootstrap resampling as the rest of the table.
     """
     if not random_json_path.exists():
         return results_df
@@ -348,7 +350,7 @@ def plot_specific_train_count_barplot_on_ax(
 
             if not method_data.empty:
                 values.append(float(method_data[metric].values[0]))
-                std_col = f"{metric}_std"
+                std_col = f"{metric}_ci95"
                 if std_col in method_data.columns and not pd.isna(method_data[std_col].values[0]):
                     errors.append(float(method_data[std_col].values[0]))
                 else:
@@ -560,7 +562,7 @@ def plot_panel_c_mlp_subplots(
 
             color = VARIANT_COLORS.get(variant, "#666666")
             marker = VARIANT_MARKERS.get(variant, "x")
-            std_col = f"{metric}_std"
+            std_col = f"{metric}_ci95"
             has_std = std_col in var_data.columns and not var_data[std_col].isna().all()
 
             if has_std:

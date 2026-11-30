@@ -36,10 +36,13 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from evaluate.eval_finetune_json import (  # noqa: E402
+    CI95_Z,
     DEFAULT_LEAF_GROUPS,
     METRIC_DISPLAY,
     MODEL_FAMILY_DISPLAY,
+    N_BOOTSTRAP,
     VARIANT_DISPLAY,
+    bootstrap_metrics,
     find_json_files,
     load_all_results,
     load_and_process_json,
@@ -96,8 +99,9 @@ def parse_args() -> argparse.Namespace:
     p.add_argument(
         "--replicate-json-path",
         type=str,
-        default="results/final_leaf/GSE273033/experiment_results.json",
-        help="Replicate-split JSON path for GSE273033",
+        default="results/final_leaf/GSE273033",
+        help="Replicate-split results for GSE273033: a JSON, or a directory with one JSON per "
+             "held-out replicate (leave-one-replicate-out)",
     )
     p.add_argument(
         "--cross-json-path",
@@ -126,7 +130,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument(
         "--panel-d-bootstrap",
         type=int,
-        default=10,
+        default=N_BOOTSTRAP,
         help="Number of bootstrap resamples per model for panel d violin distributions",
     )
     p.add_argument("--dpi", type=int, default=180, help="Figure resolution")
@@ -262,7 +266,7 @@ def plot_group_bar_panel(
             ]
             if not method_data.empty:
                 values.append(float(method_data[metric].values[0]))
-                std_col = f"{metric}_std"
+                std_col = f"{metric}_ci95"
                 if std_col in method_data.columns and not pd.isna(method_data[std_col].values[0]):
                     errors.append(float(method_data[std_col].values[0]))
                 else:
@@ -390,25 +394,11 @@ def bootstrap_metric_samples(
     random_state: int,
 ) -> np.ndarray:
     """Return bootstrap metric samples for one model prediction vector."""
-    y_true_arr = np.asarray(y_true)
-    y_pred_arr = np.asarray(y_pred)
-
-    if len(y_true_arr) == 0 or len(y_true_arr) != len(y_pred_arr):
+    if len(y_true) == 0 or len(y_true) != len(y_pred):
         return np.array([], dtype=float)
 
-    rng = np.random.RandomState(random_state)
-    n_samples = len(y_true_arr)
-    samples = []
-
-    for _ in range(n_bootstrap):
-        idx = rng.choice(n_samples, size=n_samples, replace=True)
-        yt = y_true_arr[idx]
-        yp = y_pred_arr[idx]
-        value = compute_metric_value(yt, yp, metric)
-        if not np.isnan(value):
-            samples.append(float(value))
-
-    return np.asarray(samples, dtype=float)
+    samples = bootstrap_metrics(y_true, y_pred, n_bootstrap=n_bootstrap, random_state=random_state)[metric]
+    return samples[~np.isnan(samples)]
 
 
 def extract_panel_d_bootstrap_values(
@@ -491,7 +481,12 @@ def plot_panel_d(
     metric: str,
     n_bootstrap: int,
 ) -> pd.DataFrame:
-    """Plot scenario trend panel for grouped classifier categories."""
+    """Plot scenario trend panel for grouped classifier categories.
+
+    Each scenario is one JSON, or a directory with one JSON per held-out replicate
+    (leave-one-replicate-out): model means are then averaged over the folds and the
+    bootstrap values of all folds are pooled.
+    """
     scenario_paths = [
         ("Random Split", random_json),
         ("Replicate Split", replicate_json),
@@ -506,10 +501,12 @@ def plot_panel_d(
     pooling_values = []
 
     for scenario, path in scenario_paths:
+        path = Path(path)
         if not path.exists():
             raise FileNotFoundError(f"Missing scenario JSON: {path}")
+        fold_paths = [Path(f) for f in find_json_files(str(path))] if path.is_dir() else [path]
 
-        scenario_df = load_and_process_json(str(path), hide_pca=False)
+        scenario_df = load_all_results([str(f) for f in fold_paths], hide_pca=False, n_bootstrap=n_bootstrap)
         if scenario_df.empty:
             raise RuntimeError(f"No usable rows in: {path}")
 
@@ -518,13 +515,18 @@ def plot_panel_d(
         cons_subset = scenario_df[scenario_df["variant"].isin(conserving_variants)][metric].astype(float)
         pool_subset = scenario_df[scenario_df["variant"].isin(pooling_variants)][metric].astype(float)
 
-        cons_boot, pool_boot = extract_panel_d_bootstrap_values(
-            json_path=path,
-            metric=metric,
-            conserving_variants=conserving_variants,
-            pooling_variants=pooling_variants,
-            n_bootstrap=n_bootstrap,
-        )
+        fold_boots = [
+            extract_panel_d_bootstrap_values(
+                json_path=fold_path,
+                metric=metric,
+                conserving_variants=conserving_variants,
+                pooling_variants=pooling_variants,
+                n_bootstrap=n_bootstrap,
+            )
+            for fold_path in fold_paths
+        ]
+        cons_boot = np.concatenate([cons for cons, _ in fold_boots])
+        pool_boot = np.concatenate([pool for _, pool in fold_boots])
 
         # Fallback to per-model point estimates if bootstrap extraction has no valid samples.
         conserving_values.append(cons_boot if cons_boot.size > 0 else cons_subset.values)
@@ -540,6 +542,8 @@ def plot_panel_d(
                 "mean": c_mean,
                 "std": c_std,
                 "n_models": c_n,
+                "ci95": CI95_Z * float(np.std(conserving_values[-1], ddof=1)),
+                "n_folds": len(fold_paths),
             }
         )
         rows.append(
@@ -549,6 +553,8 @@ def plot_panel_d(
                 "mean": p_mean,
                 "std": p_std,
                 "n_models": p_n,
+                "ci95": CI95_Z * float(np.std(pooling_values[-1], ddof=1)),
+                "n_folds": len(fold_paths),
             }
         )
 

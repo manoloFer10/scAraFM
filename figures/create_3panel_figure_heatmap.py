@@ -9,8 +9,9 @@ instead of a barplot:
 - columns = model heads (LR, XGB, MLP), repeated per dataset, datasets grouped by
   experiment setup (Random / Replicate / Cross split) — same visual ordering as the bar
   panel,
-- each cell shows the AUROC (color + printed number), with the standard deviation printed
-  beneath it in smaller type as ``±std``.
+- each cell shows the AUROC (color + printed number), with its 95% CI half-width printed
+  beneath it in smaller type as ``±ci`` (bootstrap over the test cells; datasets evaluated
+  leave-one-replicate-out show the mean over the held-out replicates).
 
 The CNN/scbert ``finetuned`` result keeps its own row; it is placed under the **MLP**
 column, and the LR / XGB columns of that row are marked ``-``.
@@ -44,6 +45,7 @@ from evaluate.eval_finetune_json import (  # noqa: E402
     GROUP_ORDER,
     METRIC_DISPLAY,
     MODEL_FAMILY_DISPLAY,
+    N_BOOTSTRAP,
     VARIANT_DISPLAY,
     find_json_files,
     get_grouped_datasets,
@@ -91,8 +93,9 @@ def parse_args() -> argparse.Namespace:
     p.add_argument(
         "--replicate-json-path",
         type=str,
-        default="results/final_leaf/GSE273033/experiment_results.json",
-        help="Replicate-split JSON path for GSE273033",
+        default="results/final_leaf/GSE273033",
+        help="Replicate-split results for GSE273033: a JSON, or a directory with one JSON per "
+             "held-out replicate (leave-one-replicate-out)",
     )
     p.add_argument(
         "--cross-json-path",
@@ -133,14 +136,14 @@ def parse_args() -> argparse.Namespace:
     p.add_argument(
         "--panel-b-bootstrap",
         type=int,
-        default=1000,
+        default=N_BOOTSTRAP,
         help="Number of bootstrap resamples per model for panel b violins",
     )
     p.add_argument(
         "--std-bootstrap",
         type=int,
-        default=100,
-        help="Number of bootstrap resamples used for the per-cell heatmap ±std",
+        default=N_BOOTSTRAP,
+        help="Number of bootstrap resamples behind the 95%% CIs (heatmap cells and panel c error bars)",
     )
     p.add_argument("--dpi", type=int, default=300, help="Figure resolution")
     return p.parse_args()
@@ -316,8 +319,8 @@ def plot_panel_a_heatmap(
 
     rows = list(VARIANT_ORDER)
 
-    # Lookup (dataset_id, full_method) -> value / std.
-    std_col = f"{metric}_std"
+    # Lookup (dataset_id, full_method) -> value / 95% CI half-width.
+    std_col = f"{metric}_ci95"
     value_lookup: dict[tuple[str, str], float] = {}
     std_lookup: dict[tuple[str, str], float] = {}
     for _, row in filtered_df.iterrows():

@@ -12,8 +12,8 @@ only the heatmap is drawn.
 - rows    = representation variants (raw, CLS, WM, ENS, PCA 1/2/3, finetuned),
 - columns = model heads (LR, XGB, MLP), repeated per dataset, datasets grouped by
   experiment setup (Random / Replicate split),
-- each cell shows the AUROC (color + printed number), with the standard deviation printed
-  beneath it in smaller type as ``±std``.
+- each cell shows the AUROC (color + printed number), with its 95% CI half-width printed
+  beneath it in smaller type as ``±ci``.
 
 Run from the repo root so the `evaluate` and `figures` packages are importable:
     python -m figures.create_root_heatmap --help
@@ -34,6 +34,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from evaluate.eval_finetune_json import (  # noqa: E402
     DEFAULT_LEAF_GROUPS,
+    N_BOOTSTRAP,
     find_json_files,
     load_all_results,
 )
@@ -64,8 +65,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument(
         "--std-bootstrap",
         type=int,
-        default=50,
-        help="Number of bootstrap resamples used for the per-cell heatmap ±std",
+        default=N_BOOTSTRAP,
+        help="Number of bootstrap resamples behind the per-cell 95%% CI",
     )
     p.add_argument("--dpi", type=int, default=300, help="Figure resolution")
     return p.parse_args()
