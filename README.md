@@ -118,17 +118,3 @@ python -m figures.create_3panel_figure_heatmap "${FIG_ARGS[@]}" \
 ```
 
 Results land under `results/{root,leaf}/{dataset_id}/`. Pretraining is optional; the downloaded weights are used by default (see 3).
-
-
-## 7. Generate figures
-
-Run from the repo root after 4/6 produces the evaluation results. Each script writes a
-`.png` + matching `.svg` under `evaluation/figure_creation/`, and defaults to `--metric aucroc`.
-
-| Paper figure | Command | Output |
-|---|---|---|
-| **Figure 2** | `python -m figures.create_3panel_figure_heatmap` | `evaluation/figure_creation/composite_leaf_3panel_aucroc_heatmap.png` |
-| **Sup. Figure 1**  | `python -m figures.create_subplot_matrix_figure --outdir evaluation/figure_creation/leaf --n-bootstrap 2000` | `evaluation/figure_creation/leaf/subplot_matrix_aucroc_bootstrap2000.png` |
-| **Sup. Figure 2**  | `python -m figures.create_subplot_matrix_figure --results-dir results/final_root --outdir evaluation/figure_creation/root --n-bootstrap 2000 --random-results-dir "" --random-json-path ""` | `evaluation/figure_creation/root/subplot_matrix_aucroc_bootstrap2000.png` |
-| **Sup. Figure 3**  | `python -m figures.create_root_heatmap` | `evaluation/figure_creation/root_heatmap_aucroc.png` |
-
