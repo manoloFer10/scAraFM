@@ -5,11 +5,14 @@
 /logs
 /.cache
 /.claude
+/tmp
+/paper_latex
 /data/scAra*
 /checkpoints
 /model/weights
 CLAUDE.md
 evaluate/mock
+evaluation/
 .env
 
 *.gz
