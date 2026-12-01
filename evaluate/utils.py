@@ -94,9 +94,9 @@ class MLPClassifier(nn.Module):
 
 
 class Identity(torch.nn.Module):
-    def __init__(self, dropout = 0., h_dim = 100, out_dim = 10, SEQ_LEN=4000): #use performerlm.max_seq_len for SEQ_LEN
+    def __init__(self, dropout = 0., h_dim = 100, out_dim = 10, SEQ_LEN=4000, emb_dim=200): #use performerlm.max_seq_len for SEQ_LEN
         super(Identity, self).__init__()
-        self.conv1 = nn.Conv2d(1, 1, (1, 200))
+        self.conv1 = nn.Conv2d(1, 1, (1, emb_dim))
         self.act = nn.ReLU()
         self.fc1 = nn.Linear(in_features=SEQ_LEN, out_features=512, bias=True)
         self.act1 = nn.ReLU()
@@ -106,11 +106,16 @@ class Identity(torch.nn.Module):
         self.dropout2 = nn.Dropout(dropout)
         self.fc3 = nn.Linear(in_features=h_dim, out_features=out_dim, bias=True)
 
-    def forward(self, x):
+    def token_scores(self, x):
+        """Convolution over the embedding dimension: (batch, tokens, emb_dim) -> (batch, tokens)."""
         x = x[:,None,:,:]
         x = self.conv1(x)
         x = self.act(x)
         x = x.view(x.shape[0],-1)
+        return x
+
+    def classify(self, x):
+        """MLP over one scalar per position: (batch, SEQ_LEN) -> (batch, out_dim)."""
         x = self.fc1(x)
         x = self.act1(x)
         x = self.dropout1(x)
@@ -119,6 +124,9 @@ class Identity(torch.nn.Module):
         x = self.dropout2(x)
         x = self.fc3(x)
         return x
+
+    def forward(self, x):
+        return self.classify(self.token_scores(x))
 
 def preprocess_for_scbert(input_data, input_labels, gene_list, batch_size, random_state, shuffle=True):
     """
@@ -137,6 +145,12 @@ def preprocess_for_scbert(input_data, input_labels, gene_list, batch_size, rando
     train_dataset = SCDatasetFromDataFrame(input_data, input_labels_series, gene_list, n_classes=7)
     train_dataloader = DataLoader(train_dataset, batch_size=batch_size, num_workers=2, shuffle=shuffle)
     return train_dataloader
+
+
+def scbert_dataloader(scbert, input_data, input_labels, batch_size, random_state, shuffle=True):
+    if hasattr(scbert, 'make_dataloader'):
+        return scbert.make_dataloader(input_data, input_labels, batch_size, shuffle=shuffle)
+    return preprocess_for_scbert(input_data, input_labels, scbert.gene_list, batch_size, random_state, shuffle=shuffle)
 
 
 class CosineAnnealingWarmupRestarts(_LRScheduler):
@@ -232,21 +246,27 @@ def train_scbert_classifier(scbert, X_train, y_train, X_val, y_val, batch_size =
     X_train: AnnData object with training data
     """
     #Data setup
-    train_loader = preprocess_for_scbert(X_train, y_train, scbert.gene_list, batch_size, random_state)
-    val_loader = preprocess_for_scbert(X_val, y_val, scbert.gene_list, batch_size, random_state)    
+    train_loader = scbert_dataloader(scbert, X_train, y_train, batch_size, random_state)
+    val_loader = scbert_dataloader(scbert, X_val, y_val, batch_size, random_state)
     
     #Model setup
-    for param in scbert.parameters():
-        param.requires_grad = False
-    for param in scbert.norm.parameters():
-        param.requires_grad = True
-    for param in scbert.performer.net.layers[-2].parameters():
-        param.requires_grad = True
+    if hasattr(scbert, 'set_finetune_trainable'):
+        scbert.set_finetune_trainable()
+    else:
+        for param in scbert.parameters():
+            param.requires_grad = False
+        for param in scbert.norm.parameters():
+            param.requires_grad = True
+        for param in scbert.performer.net.layers[-2].parameters():
+            param.requires_grad = True
 
     n_classes = len(np.unique(y_train))
     h_dim = 128
     dropout = 0.2
-    scbert.to_out = Identity(dropout = dropout, h_dim = h_dim, out_dim = n_classes, SEQ_LEN=scbert.max_seq_len)
+    if hasattr(scbert, 'attach_head'):
+        scbert.attach_head(n_classes, dropout, h_dim)
+    else:
+        scbert.to_out = Identity(dropout = dropout, h_dim = h_dim, out_dim = n_classes, SEQ_LEN=scbert.max_seq_len)
     scbert = scbert.to(device)
 
     os.makedirs(ckpt_dir, exist_ok=True)
@@ -354,7 +374,11 @@ def train_scbert_classifier(scbert, X_train, y_train, X_val, y_val, batch_size =
                     max_acc = cur_acc
                     print(f'New best at Epoch: {i} | Val Loss: {val_loss:.6f} | Accuracy: {100*cur_acc:6.4f}%  ==')
                     trigger_times = 0
+                    previous_best = best_ckpt_path
                     best_ckpt_path = save_ckpt(i, scbert, optimizer, scheduler, val_loss, 'best_scbert_classifier', ckpt_dir)
+                    # Large backbones (model/baselines) keep only the latest best checkpoint on disk.
+                    if getattr(scbert, 'keep_only_best_ckpt', False) and previous_best and previous_best != best_ckpt_path and os.path.exists(previous_best):
+                        os.remove(previous_best)
                     if best_ckpt_path is None:
                         pattern = os.path.join(ckpt_dir, 'best_scbert_classifier*')
                         candidates = [path for path in glob.glob(pattern) if os.path.isfile(path)]
@@ -395,7 +419,7 @@ def evaluate_scbert(scbert, X_test, y_test, metadata, device=None, batch_size=16
         scbert.eval()
 
     # Use shuffle=False for evaluation to preserve sample order
-    dataloader = preprocess_for_scbert(X_test, y_test, scbert.gene_list, batch_size=batch_size, random_state=random_state, shuffle=False)
+    dataloader = scbert_dataloader(scbert, X_test, y_test, batch_size=batch_size, random_state=random_state, shuffle=False)
 
     preds, trues, probas = [], [], []
     with torch.no_grad():
