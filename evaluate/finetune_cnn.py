@@ -19,6 +19,12 @@ Same arguments as `evaluate.finetune`, minus `--do_grid_search_cv`, plus:
                       stored there.
     --dry_run         build the split, run the `--reference_json` check and exit (no training,
                       nothing written; needs no GPU).
+    --embedding_model scAra (default) or scPlantLLM. With scPlantLLM, `--ckpt_path` is the
+                      released scPlantLLM checkpoint (model/baselines/setup_scplantllm.sh) and the
+                      dataset paths are its input matrices (data/scAra_Leaf/test/scplantllm). The
+                      NumPy draws that precede the split are repeated, so the cells are those of
+                      the scAra run with the same arguments; the split fingerprint printed by
+                      every run (and by `--dry_run`) is the same for both models.
 
 Usage (run from repo root):
     python -m evaluate.finetune_cnn --ckpt_path … --dataset_path … --dataset_id … \
@@ -33,9 +39,10 @@ import pandas as pd
 import time
 import logging
 import json
+import hashlib
 
 from sklearn.model_selection import train_test_split
-from model.performer.performer import PerformerLM
+from model.performer.performer import PerformerLM, filter_gene2vec_weight, read_gene_list
 from evaluate.utils import train_scbert_classifier, evaluate_scbert
 from evaluate.finetune import (
     get_balanced_indices, split_data, split_data_replicate,
@@ -45,13 +52,18 @@ from evaluate.finetune import (
 import scanpy as sc
 
 
-def load_data_dict(datapath, dataset_id, gene_list, mode=''):
+def load_data_dict(datapath, dataset_id, gene_list, mode='', expression_fn=None):
+    """`expression_fn(adata)` builds the model input of a backbone from model/baselines (a cells x
+    genes DataFrame); by default the expression is aligned to `gene_list`, as for scAraFM."""
     print(f"Loading data for {datapath}...")
     adata = sc.read_h5ad(datapath)
 
-    raw_expression = pd.DataFrame(adata.X.toarray(), index=adata.obs_names, columns=adata.var_names)
-    # Align to gene_list to ensure consistency with the model vocabulary
-    raw_expression = raw_expression.reindex(columns=gene_list, fill_value=0)
+    if expression_fn is not None:
+        raw_expression = expression_fn(adata)
+    else:
+        raw_expression = pd.DataFrame(adata.X.toarray(), index=adata.obs_names, columns=adata.var_names)
+        # Align to gene_list to ensure consistency with the model vocabulary
+        raw_expression = raw_expression.reindex(columns=gene_list, fill_value=0)
     metadata = adata.obs
 
     if 'Genotype' in adata.obs.columns:
@@ -101,6 +113,13 @@ def check_reference_test_labels(reference_json, train_count, y_test):
             "The test split is not matched to the reference run."
         )
     print(f"Matched to {reference_json}: train_count={train_count} present, test labels identical ({len(y_test)} cells).")
+
+
+def split_fingerprint(train_cells, val_cells, test_cells):
+    """Short hash of the cell names of each split, in order."""
+    def digest(cells):
+        return hashlib.sha256("\n".join(map(str, cells)).encode()).hexdigest()[:16]
+    return f"train={digest(train_cells)} ({len(train_cells)}) val={digest(val_cells)} ({len(val_cells)}) test={digest(test_cells)} ({len(test_cells)})"
 
 
 def run_pipeline(scbert_model, dataset_path, dataset_id, data_dict, results_dir, batch_size = 16, parent_run=None, device="cuda",
@@ -228,6 +247,7 @@ def run_pipeline(scbert_model, dataset_path, dataset_id, data_dict, results_dir,
     if is_all:
         train_count = len(X_train_raw)
 
+    print(f"Split fingerprint: {split_fingerprint(X_train_raw.index, X_val_raw.index, X_test_raw.index)}")
     if reference_json:
         check_reference_test_labels(reference_json, train_count, y_test)
     if dry_run:
@@ -329,6 +349,9 @@ if __name__ == "__main__":
                         help="experiment_results*.json of a full-pipeline (evaluate.finetune) run of the same dataset and split. "
                              "The run stops before training unless its train count and test labels match that file.")
     parser.add_argument("--dry_run", action='store_true', help="Build the split, run the --reference_json check and exit without training.")
+    parser.add_argument("--embedding_model", choices=["scAra", "scPlantLLM"], default="scAra",
+                        help="Backbone that is fine-tuned. scPlantLLM: --ckpt_path is the released scPlantLLM checkpoint and "
+                             "the dataset paths are its input matrices (data/scAra_Leaf/test/scplantllm).")
     args = parser.parse_args()
 
     np.random.seed(args.seed)
@@ -340,16 +363,26 @@ if __name__ == "__main__":
     assert os.path.exists(args.ckpt_path), f"--ckpt_path does not exist: {args.ckpt_path}"
     gene_list = list(pd.read_csv(args.gene_csv)['gene_name'])
     n_genes = len(gene_list)
-    # Also draws from the NumPy RNG (random vectors for genes without a gene2vec embedding), as in evaluate.finetune.
-    model = PerformerLM.from_checkpoint(args.ckpt_path, n_genes, gene_csv=args.gene_csv, device=device)
-    model.eval()
-    print(f"Loaded model from {args.ckpt_path}")
+    expression_fn = None
+    if args.embedding_model == "scAra":
+        # Also draws from the NumPy RNG (random vectors for genes without a gene2vec embedding), as in evaluate.finetune.
+        model = PerformerLM.from_checkpoint(args.ckpt_path, n_genes, gene_csv=args.gene_csv, device=device)
+    else:
+        from model.baselines import scplantllm
+        # The same NumPy draws as PerformerLM.from_checkpoint, so that class balancing picks the cells of the scAra runs.
+        filter_gene2vec_weight('model/gene2vec/gene2vec_80.txt', read_gene_list(args.gene_csv), dim=200)
+        # The split does not depend on the backbone: a dry run does not build it.
+        model = None if args.dry_run else scplantllm.load_scplantllm_classifier(args.ckpt_path, gene_list, device=device)
+        expression_fn = scplantllm.binned_frame  # bins per dataset, over all its cells, as upstream
+    if model is not None:
+        model.eval()
+        print(f"Loaded model from {args.ckpt_path}")
 
-    data = load_data_dict(args.dataset_path, args.dataset_id, gene_list, 'train')
+    data = load_data_dict(args.dataset_path, args.dataset_id, gene_list, 'train', expression_fn=expression_fn)
 
     if args.test_dataset_path is not None:
         print(f"Loading test dataset from {args.test_dataset_path}")
-        test_data = load_data_dict(args.test_dataset_path, args.test_dataset_id, gene_list, 'test')
+        test_data = load_data_dict(args.test_dataset_path, args.test_dataset_id, gene_list, 'test', expression_fn=expression_fn)
         data.update(test_data)  # merge train and test data dicts
 
     exp_name = f"{args.model_style}"
