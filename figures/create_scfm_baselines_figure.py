@@ -71,10 +71,10 @@ def parse_args() -> argparse.Namespace:
                    default="results/GSE_RANDOM_SPLIT/GSE273033/experiment_results.json",
                    help="scAraFM, random split of GSE273033 (set empty to skip)")
     p.add_argument("--scplantllm-results-dir", type=str,
-                   default="results/revision_R1/scfm_baselines/scPlantLLM/final",
+                   default="results/revision_R1/scfm_baselines/scPlantLLM_counts/final",
                    help="Directory with the experiment_results*.json files of scPlantLLM (set empty to skip the model)")
     p.add_argument("--scplantllm-random-json-path", type=str,
-                   default="results/revision_R1/scfm_baselines/scPlantLLM/final_random_GSE273033/experiment_results.json",
+                   default="results/revision_R1/scfm_baselines/scPlantLLM_counts/final_random_GSE273033/experiment_results.json",
                    help="scPlantLLM, random split of GSE273033 (set empty to skip)")
     p.add_argument("--scplantformer-results-dir", type=str, default="",
                    help="Directory with the experiment_results*.json files of scPlantFormer (empty: model not drawn)")
