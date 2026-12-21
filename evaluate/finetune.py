@@ -8,12 +8,13 @@ import mlflow
 import time
 import logging
 import json
+import hashlib
 
 from sklearn.metrics import accuracy_score, f1_score, classification_report, roc_auc_score
 from sklearn.model_selection import train_test_split
 from sklearn.preprocessing import StandardScaler
 from torch.utils.data import DataLoader, TensorDataset
-from model.performer.performer import PerformerLM
+from model.performer.performer import PerformerLM, filter_gene2vec_weight, read_gene_list
 from tqdm import tqdm
 from contextlib import contextmanager
 from evaluate.utils import (
@@ -27,6 +28,66 @@ import scanpy as sc
 import gc
 
 N_CLASSES = 7
+STAGES = ('raw', 'cls', 'per_gene', 'WM', 'scbert')  # stages of run_pipeline, in order
+RAW_PARAM_MODELS = ('logreg', 'xgboost', 'mlp')      # raw-battery models whose hyperparameters the per-gene ensemble reuses
+
+
+def check_reference_test_labels(reference_json, train_count, y_test):
+    """Stop unless this run is matched to a full-pipeline run stored in ``reference_json``.
+
+    The reference must contain the same train count, and ``y_test`` must equal, in order, test
+    labels stored there. The test set of a dataset and split does not depend on the train
+    count, so the labels of every train count in the file are accepted (older runs stored the
+    labels of some train counts in shuffled order).
+    """
+    with open(reference_json, 'r') as f:
+        reference = json.load(f)
+
+    if str(train_count) not in reference:
+        raise RuntimeError(
+            f"train_count={train_count} is not in {reference_json} (has: {sorted(reference, key=int)}). "
+            "The train split is not matched to the reference run."
+        )
+
+    stored = [
+        battery['test_labels']
+        for experiment in reference.values()
+        for battery in experiment.get('batteries', {}).values()
+        if battery.get('test_labels') is not None
+    ]
+    if not any(np.array_equal(labels, y_test) for labels in stored):
+        raise RuntimeError(
+            f"Test labels ({len(y_test)} cells) differ from every test-label set stored in {reference_json}. "
+            "The test split is not matched to the reference run."
+        )
+    print(f"Matched to {reference_json}: train_count={train_count} present, test labels identical ({len(y_test)} cells).")
+
+
+def split_fingerprint(train_cells, val_cells, test_cells):
+    """Short hash of the cell names of each split, in order."""
+    def digest(cells):
+        return hashlib.sha256("\n".join(map(str, cells)).encode()).hexdigest()[:16]
+    return f"train={digest(train_cells)} ({len(train_cells)}) val={digest(val_cells)} ({len(val_cells)}) test={digest(test_cells)} ({len(test_cells)})"
+
+
+def reference_raw_params(reference_json, train_count):
+    """Hyperparameters of the raw battery of a stored run, in the form `run_pipeline` hands them
+    to the per-gene ensemble (`best_params_raw`).
+
+    Read from `batteries.battery_raw.model_info` of the `train_count` entry of an
+    `experiment_results*.json` (`evaluate.extract_results`). A model whose hyperparameters are
+    not stored there is left out.
+    """
+    with open(reference_json, 'r') as f:
+        model_info = json.load(f)[str(train_count)]['batteries']['battery_raw']['model_info']
+    params = {}
+    for name, info in model_info.items():
+        if 'best_params' in info:
+            params[name] = info['best_params']
+        elif 'params' in info:
+            params[name] = info['params']
+    return params
+
 
 def split_data(X, y, train_count, test_size=0.2, seed=42, is_all=False):
     # Calculate absolute test size
@@ -315,8 +376,16 @@ def subset_genes_memmap(source_mmap, gene_indices, cache_dir='cache'):
 
 def run_pipeline(scbert_model, dataset_path, dataset_id, data_dict, results_dir, batch_size = 16, parent_run=None, device="cuda",
                  lr_frozen=1e-3, lr_finetune_head=1e-3, lr_finetune_all=1e-4, lr_full=1e-4, train_count=None, seed=42, do_grid_search_cv=False, is_all=False,
-                 split_strategy='random', test_replicate=None):
-    
+                 split_strategy='random', test_replicate=None, stages=STAGES, raw_params=None, reference_json=None,
+                 ensemble_block_dims=1):
+    """`stages`: the stages to run (default: all of `STAGES`). Without 'raw', the per-gene ensemble
+    takes the hyperparameters that the raw battery would have supplied from `raw_params`
+    ({'logreg': …, 'xgboost': …, 'mlp': …}) and, for the models missing there, from the raw
+    battery of the same train count in `reference_json`. `reference_json`: results of a
+    full-pipeline run of the same dataset and split; the run stops before any training unless
+    its train count and test labels match that file. `ensemble_block_dims`: embedding dimensions
+    the per-gene ensemble reads into RAM at a time (`evaluate.utils.train_ensemble`)."""
+
     temp_files_to_cleanup = []
     pipeline_start_time = time.time()
 
@@ -468,6 +537,21 @@ def run_pipeline(scbert_model, dataset_path, dataset_id, data_dict, results_dir,
         test_metadata_raw = metadata_full_train.loc[test_idx]
         test_metadata_emb = test_metadata_raw
 
+    print(f"Split fingerprint: {split_fingerprint(X_train_raw.index, X_val_raw.index, X_test_raw.index)}")
+    if reference_json:
+        check_reference_test_labels(reference_json, len(X_train_raw), y_test)
+    best_params_raw = dict(raw_params or {})  # replaced by the raw battery when it is run
+    if 'per_gene' in stages and 'raw' not in stages:
+        if reference_json:
+            best_params_raw = {**reference_raw_params(reference_json, len(X_train_raw)), **best_params_raw}
+        missing = [name for name in RAW_PARAM_MODELS if name not in best_params_raw]
+        if missing:
+            raise ValueError(
+                f"No raw-battery hyperparameters for {missing} (train_count={len(X_train_raw)}): the per-gene ensemble "
+                "takes them from the raw battery, which is not run. Give them with --raw_params or a --reference_json that stores them."
+            )
+        print(f"Per-gene ensemble hyperparameters (raw battery not run): {best_params_raw}")
+
     params = {"dataset_path": dataset_path, "train_count": train_count}
     
     # Align columns before scaling if they differ
@@ -527,128 +611,133 @@ def run_pipeline(scbert_model, dataset_path, dataset_id, data_dict, results_dir,
     # Train model batteries
     
     # # 1. Train raw battery
-    start = time.time()
-    battery_raw = ModelBattery(X_train_raw, y_train, mode='raw', do_grid_search_cv=do_grid_search_cv, random_state=seed)
-    results_raw = battery_raw.predict(X_test_raw)
-    probas_raw = battery_raw.predict_proba(X_test_raw)
-    # REMOVED: battery_raw.test_samples = X_test_raw (Prevents saving data inside model file)
-    battery_raw.test_labels = y_test_raw
-    end = time.time()
-    logger.info(f"Battery raw took {end - start:.2f} seconds.")
-    upload_battery_results(results_raw, probas_raw, y_test_raw, dataset_id, parent_run, params, mode='raw')
+    if 'raw' in stages:
+        start = time.time()
+        battery_raw = ModelBattery(X_train_raw, y_train, mode='raw', do_grid_search_cv=do_grid_search_cv, random_state=seed)
+        results_raw = battery_raw.predict(X_test_raw)
+        probas_raw = battery_raw.predict_proba(X_test_raw)
+        # REMOVED: battery_raw.test_samples = X_test_raw (Prevents saving data inside model file)
+        battery_raw.test_labels = y_test_raw
+        end = time.time()
+        logger.info(f"Battery raw took {end - start:.2f} seconds.")
+        upload_battery_results(results_raw, probas_raw, y_test_raw, dataset_id, parent_run, params, mode='raw')
     
-    # Extract best params
-    best_params_raw = {}
-    for name, model in battery_raw.models.items():
-        if hasattr(model, 'best_params_'):
-             best_params_raw[name] = model.best_params_
-        elif hasattr(model, 'get_params'):
-             p = model.get_params()
-             if name == 'logreg':
-                 best_params_raw[name] = {'C': p['C']}
-             elif name == 'xgboost':
-                 param_grid_keys = ['n_estimators', 'learning_rate', 'max_depth']
-                 best_params_raw[name] = {k: p[k] for k in param_grid_keys if k in p}
+        # Extract best params
+        best_params_raw = {}
+        for name, model in battery_raw.models.items():
+            if hasattr(model, 'best_params_'):
+                 best_params_raw[name] = model.best_params_
+            elif hasattr(model, 'get_params'):
+                 p = model.get_params()
+                 if name == 'logreg':
+                     best_params_raw[name] = {'C': p['C']}
+                 elif name == 'xgboost':
+                     param_grid_keys = ['n_estimators', 'learning_rate', 'max_depth']
+                     best_params_raw[name] = {k: p[k] for k in param_grid_keys if k in p}
     
-    # # SAVE AND RELEASE RAW
-    battery_raw.save(os.path.join(save_dir, f"battery_raw.joblib"))
-    del battery_raw
-    gc.collect()
+        # # SAVE AND RELEASE RAW
+        battery_raw.save(os.path.join(save_dir, f"battery_raw.joblib"))
+        del battery_raw
+        gc.collect()
 
     # 2. Train CLS battery
-    start = time.time()
-    battery_embeddings_cls = ModelBattery(X_train_emb_cls, y_train, mode='cls', do_grid_search_cv=do_grid_search_cv, random_state=seed)
-    results_embeddings_cls = battery_embeddings_cls.predict(X_test_emb_cls)
-    probas_embeddings_cls = battery_embeddings_cls.predict_proba(X_test_emb_cls)
-    #battery_embeddings_cls.test_samples = X_test_emb_cls
-    battery_embeddings_cls.test_labels = y_test_emb
-    end = time.time()
-    logger.info(f"Battery embeddings cls took {end - start:.2f} seconds.")
-    upload_battery_results(results_embeddings_cls, probas_embeddings_cls, y_test_emb, dataset_id, parent_run, params, mode='cls')
+    if 'cls' in stages:
+        start = time.time()
+        battery_embeddings_cls = ModelBattery(X_train_emb_cls, y_train, mode='cls', do_grid_search_cv=do_grid_search_cv, random_state=seed)
+        results_embeddings_cls = battery_embeddings_cls.predict(X_test_emb_cls)
+        probas_embeddings_cls = battery_embeddings_cls.predict_proba(X_test_emb_cls)
+        #battery_embeddings_cls.test_samples = X_test_emb_cls
+        battery_embeddings_cls.test_labels = y_test_emb
+        end = time.time()
+        logger.info(f"Battery embeddings cls took {end - start:.2f} seconds.")
+        upload_battery_results(results_embeddings_cls, probas_embeddings_cls, y_test_emb, dataset_id, parent_run, params, mode='cls')
     
-    # SAVE AND RELEASE CLS
-    battery_embeddings_cls.save(os.path.join(save_dir, f"battery_embeddings_cls.joblib"))
-    del battery_embeddings_cls
-    gc.collect()
+        # SAVE AND RELEASE CLS
+        battery_embeddings_cls.save(os.path.join(save_dir, f"battery_embeddings_cls.joblib"))
+        del battery_embeddings_cls
+        gc.collect()
 
     # 3. Train Per Gene battery
-    start = time.time()
-    battery_embeddings_per_gene = ModelBattery(X_train_emb_per_gene, y_train, mode='per_gene', do_grid_search_cv=do_grid_search_cv, random_state=seed, params_dict=best_params_raw)
-    results_embeddings_per_gene = battery_embeddings_per_gene.predict(X_test_emb_per_gene)
-    probas_embeddings_per_gene = battery_embeddings_per_gene.predict_proba(X_test_emb_per_gene)
-    #battery_embeddings_per_gene.test_samples = X_test_emb_per_gene
-    battery_embeddings_per_gene.test_labels = y_test_emb
-    end = time.time()
-    logger.info(f"Battery embeddings per gene took {end - start:.2f} seconds.")
-    upload_battery_results(results_embeddings_per_gene, probas_embeddings_per_gene, y_test_emb, dataset_id, parent_run, params, mode='per_gene')
+    if 'per_gene' in stages:
+        start = time.time()
+        battery_embeddings_per_gene = ModelBattery(X_train_emb_per_gene, y_train, mode='per_gene', do_grid_search_cv=do_grid_search_cv, random_state=seed, params_dict=best_params_raw, ensemble_block_dims=ensemble_block_dims)
+        results_embeddings_per_gene = battery_embeddings_per_gene.predict(X_test_emb_per_gene)
+        probas_embeddings_per_gene = battery_embeddings_per_gene.predict_proba(X_test_emb_per_gene)
+        #battery_embeddings_per_gene.test_samples = X_test_emb_per_gene
+        battery_embeddings_per_gene.test_labels = y_test_emb
+        end = time.time()
+        logger.info(f"Battery embeddings per gene took {end - start:.2f} seconds.")
+        upload_battery_results(results_embeddings_per_gene, probas_embeddings_per_gene, y_test_emb, dataset_id, parent_run, params, mode='per_gene')
     
-    # SAVE AND RELEASE PER GENE
-    battery_embeddings_per_gene.save(os.path.join(save_dir, f"battery_embeddings_per_gene.joblib"))
-    del battery_embeddings_per_gene
-    gc.collect()
+        # SAVE AND RELEASE PER GENE
+        battery_embeddings_per_gene.save(os.path.join(save_dir, f"battery_embeddings_per_gene.joblib"))
+        del battery_embeddings_per_gene
+        gc.collect()
 
     # 4. Train WM battery
-    start = time.time()
-    battery_WM = ModelBattery(X_train_emb_per_gene_wm, y_train, mode='raw', do_grid_search_cv=do_grid_search_cv, random_state=seed)
-    results_WM = battery_WM.predict(X_test_emb_per_gene_wm)
-    probas_WM = battery_WM.predict_proba(X_test_emb_per_gene_wm)
-    #battery_WM.test_samples = X_test_emb_per_gene_wm
-    battery_WM.test_labels = y_test_emb
-    end = time.time()
-    logger.info(f"Battery weighted mean embeddings took {end - start:.2f} seconds.")
-    upload_battery_results(results_WM, probas_WM, y_test_emb, dataset_id, parent_run, params, mode='WM')
+    if 'WM' in stages:
+        start = time.time()
+        battery_WM = ModelBattery(X_train_emb_per_gene_wm, y_train, mode='raw', do_grid_search_cv=do_grid_search_cv, random_state=seed)
+        results_WM = battery_WM.predict(X_test_emb_per_gene_wm)
+        probas_WM = battery_WM.predict_proba(X_test_emb_per_gene_wm)
+        #battery_WM.test_samples = X_test_emb_per_gene_wm
+        battery_WM.test_labels = y_test_emb
+        end = time.time()
+        logger.info(f"Battery weighted mean embeddings took {end - start:.2f} seconds.")
+        upload_battery_results(results_WM, probas_WM, y_test_emb, dataset_id, parent_run, params, mode='WM')
 
-    # SAVE AND RELEASE WM
-    battery_WM.save(os.path.join(save_dir, f"battery_WM.joblib"))
-    del battery_WM
-    gc.collect()
+        # SAVE AND RELEASE WM
+        battery_WM.save(os.path.join(save_dir, f"battery_WM.joblib"))
+        del battery_WM
+        gc.collect()
 
     # scBERT finetuning
-    start_time = time.time()
-    logger.info("Starting scBERT finetuning...")
+    if 'scbert' in stages:
+        start_time = time.time()
+        logger.info("Starting scBERT finetuning...")
     
-    scbert_classifier = train_scbert_classifier(
-        scbert_model, 
-        X_train_raw, y_train_raw, 
-        X_val_raw, y_val_raw, 
-        ckpt_dir=os.path.join(results_dir, f'{train_count}_samples', 'scbert_classifier'), 
-        device=device, 
-        lr=lr_finetune_head, 
-        batch_size=batch_size, 
-        random_state=seed
-    )
+        scbert_classifier = train_scbert_classifier(
+            scbert_model, 
+            X_train_raw, y_train_raw, 
+            X_val_raw, y_val_raw, 
+            ckpt_dir=os.path.join(results_dir, f'{train_count}_samples', 'scbert_classifier'), 
+            device=device, 
+            lr=lr_finetune_head, 
+            batch_size=batch_size, 
+            random_state=seed
+        )
     
-    y_pred_scbert, y_proba_scbert, y_true_scbert = evaluate_scbert(
-        scbert_classifier, 
-        X_test_raw, y_test_raw,
-        metadata=test_metadata_raw, 
-        device=device
-    )
+        y_pred_scbert, y_proba_scbert, y_true_scbert = evaluate_scbert(
+            scbert_classifier, 
+            X_test_raw, y_test_raw,
+            metadata=test_metadata_raw, 
+            device=device
+        )
     
-    params_scbert = {
-        "strategy": 'scbert_finetune',
-        "dataset_path": dataset_path,
-        "train_count": train_count,
-        "lr_frozen": lr_frozen,
-        "lr_finetune_head": lr_finetune_head,
-        "lr_finetune_all": lr_finetune_all,
-        "lr_full": lr_full
-    }
+        params_scbert = {
+            "strategy": 'scbert_finetune',
+            "dataset_path": dataset_path,
+            "train_count": train_count,
+            "lr_frozen": lr_frozen,
+            "lr_finetune_head": lr_finetune_head,
+            "lr_finetune_all": lr_finetune_all,
+            "lr_full": lr_full
+        }
 
-    #save scBERT predictions
-    scbert_predictions_path = os.path.join(os.path.join(save_dir, "scbert_classifier"),"scbert_predictions.json")
-    os.makedirs(os.path.dirname(scbert_predictions_path), exist_ok=True)
-    with open(scbert_predictions_path, 'w') as f:
-        json.dump({
-            "y_pred": y_pred_scbert.tolist(),
-            "y_proba": y_proba_scbert.tolist(),
-            "y_true": y_true_scbert.tolist()
-        }, f)
+        #save scBERT predictions
+        scbert_predictions_path = os.path.join(os.path.join(save_dir, "scbert_classifier"),"scbert_predictions.json")
+        os.makedirs(os.path.dirname(scbert_predictions_path), exist_ok=True)
+        with open(scbert_predictions_path, 'w') as f:
+            json.dump({
+                "y_pred": y_pred_scbert.tolist(),
+                "y_proba": y_proba_scbert.tolist(),
+                "y_true": y_true_scbert.tolist()
+            }, f)
 
-    upload_to_mlflow(y_pred_scbert, y_proba_scbert, y_true_scbert, run_name=f"{dataset_id}_scbert_finetune", parent_run_id=parent_run, params=params_scbert)
+        upload_to_mlflow(y_pred_scbert, y_proba_scbert, y_true_scbert, run_name=f"{dataset_id}_scbert_finetune", parent_run_id=parent_run, params=params_scbert)
     
-    end_time = time.time()
-    logger.info(f"scBERT finetuning took {end_time - start_time:.2f} seconds.")
+        end_time = time.time()
+        logger.info(f"scBERT finetuning took {end_time - start_time:.2f} seconds.")
 
     pipeline_end_time = time.time()
     logger.info(f"Total pipeline execution time: {pipeline_end_time - pipeline_start_time:.2f} seconds.")
@@ -702,7 +791,30 @@ if __name__ == "__main__":
     parser.add_argument("--do_grid_search_cv", action='store_true', help="Whether to do grid search CV for classical models.")
     parser.add_argument("--tissue", choices=["Root", "Leaf"], default="Root",
                         help="Tissue type; selects the matching cell-type markers for embedding generation.")
+    parser.add_argument("--embedding_model", choices=["scAra", "scPlantLLM"], default="scAra",
+                        help="Model the embeddings come from. scPlantLLM: --ckpt_path is the released scPlantLLM checkpoint, "
+                             "the dataset paths are its input matrices (data/scAra_Leaf/test/scplantllm) and --stages is "
+                             "limited to cls, per_gene and WM (CNN + MLP head: evaluate.finetune_cnn).")
+    parser.add_argument("--stages", nargs="+", choices=STAGES, default=list(STAGES),
+                        help="Stages to run (default: all). raw / cls / per_gene / WM: classifier batteries on the raw "
+                             "expression, the CLS embedding, the per-gene embeddings (ensemble, PCA) and their "
+                             "expression-weighted mean; scbert: CNN + MLP fine-tuning.")
+    parser.add_argument("--reference_json", type=str, default=None,
+                        help="experiment_results*.json of a full-pipeline run of the same dataset and split. The run stops "
+                             "before any training unless its train count and test labels match that file. With per_gene "
+                             "and without raw in --stages, the per-gene ensemble takes the raw-battery hyperparameters "
+                             "stored there for that train count.")
+    parser.add_argument("--raw_params", type=json.loads, default=None,
+                        help="JSON object {\"logreg\": {...}, \"xgboost\": {...}, \"mlp\": {...}}: raw-battery "
+                             "hyperparameters for the per-gene ensemble when raw is not in --stages. They take precedence "
+                             "over those of --reference_json, model by model.")
+    parser.add_argument("--ensemble_block_dims", type=int, default=1,
+                        help="Embedding dimensions the per-gene ensemble reads into RAM at a time (default 1: one per "
+                             "classifier). Same classifiers; with a per-gene array larger than the page cache, the file "
+                             "is read once per block instead of once per dimension.")
     args = parser.parse_args()
+    if args.embedding_model != "scAra" and not set(args.stages) <= {"cls", "per_gene", "WM"}:
+        parser.error(f"--embedding_model {args.embedding_model} runs --stages cls per_gene WM only")
 
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)
@@ -714,7 +826,15 @@ if __name__ == "__main__":
     gene_list = list(pd.read_csv(args.gene_csv)['gene_name'])
     n_genes = len(gene_list)
     tissue = args.tissue
-    model = PerformerLM.from_checkpoint(args.ckpt_path, n_genes, gene_csv=args.gene_csv, device=device)
+    vocab = None
+    if args.embedding_model == "scAra":
+        model = PerformerLM.from_checkpoint(args.ckpt_path, n_genes, gene_csv=args.gene_csv, device=device)
+    else:
+        from model.baselines import scplantllm
+        from evaluate.generate_embeddings_baselines import generate_both_embeddings_for_dataset as generate_baseline_embeddings
+        # The same NumPy draws as PerformerLM.from_checkpoint, so that class balancing picks the cells of the scAra runs.
+        filter_gene2vec_weight('model/gene2vec/gene2vec_80.txt', read_gene_list(args.gene_csv), dim=200)
+        model, vocab = scplantllm.load_scplantllm(args.ckpt_path, device=device)
     model.eval()
     print(f"Loaded model from {args.ckpt_path}")
 
@@ -737,10 +857,16 @@ if __name__ == "__main__":
         labels = pd.get_dummies(string_labels).astype(int).values.argmax(axis=1)
 
         # Generate CLS and per-gene embeddings in a single forward pass per batch
-        emb_cls, emb_per_gene = generate_both_embeddings_for_dataset(
-            adata=adata, model=model,
-            device=device, gene_list=gene_list, n_classes=n_classes, tissue=tissue
-        )
+        if args.embedding_model == "scAra":
+            emb_cls, emb_per_gene = generate_both_embeddings_for_dataset(
+                adata=adata, model=model,
+                device=device, gene_list=gene_list, n_classes=n_classes, tissue=tissue
+            )
+        else:
+            # Per-gene embeddings are computed for the cells of the split only, when run_pipeline copies them.
+            emb_cls, emb_per_gene = generate_baseline_embeddings(
+                adata, model, vocab, device, gene_list=gene_list, lazy_per_gene=True
+            )
 
         data_dict = {
             f'{mode}_embeddings_per_gene': emb_per_gene,
@@ -791,6 +917,10 @@ if __name__ == "__main__":
                 results_dir=args.results_dir,
                 split_strategy=args.split_strategy,
                 test_replicate=args.test_replicate,
+                stages=args.stages,
+                raw_params=args.raw_params,
+                reference_json=args.reference_json,
+                ensemble_block_dims=args.ensemble_block_dims,
             )
         except ValueError as e:
             if "remain after test split" in str(e):

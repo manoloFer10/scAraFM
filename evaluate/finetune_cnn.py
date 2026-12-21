@@ -25,6 +25,9 @@ Same arguments as `evaluate.finetune`, minus `--do_grid_search_cv`, plus:
                       NumPy draws that precede the split are repeated, so the cells are those of
                       the scAra run with the same arguments; the split fingerprint printed by
                       every run (and by `--dry_run`) is the same for both models.
+    --full_finetune   scAra only: every parameter of the backbone is updated during fine-tuning.
+                      Default (off): second-to-last Performer layer, final LayerNorm and head,
+                      as in `evaluate.finetune`.
 
 Usage (run from repo root):
     python -m evaluate.finetune_cnn --ckpt_path … --dataset_path … --dataset_id … \
@@ -39,7 +42,6 @@ import pandas as pd
 import time
 import logging
 import json
-import hashlib
 
 from sklearn.model_selection import train_test_split
 from model.performer.performer import PerformerLM, filter_gene2vec_weight, read_gene_list
@@ -47,6 +49,7 @@ from evaluate.utils import train_scbert_classifier, evaluate_scbert
 from evaluate.finetune import (
     get_balanced_indices, split_data, split_data_replicate,
     upload_to_mlflow, init_experiment_run,
+    check_reference_test_labels, split_fingerprint,
 )
 
 import scanpy as sc
@@ -84,47 +87,9 @@ def load_data_dict(datapath, dataset_id, gene_list, mode='', expression_fn=None)
     return data_dict
 
 
-def check_reference_test_labels(reference_json, train_count, y_test):
-    """Stop unless this run is matched to a full-pipeline run stored in ``reference_json``.
-
-    The reference must contain the same train count, and ``y_test`` must equal, in order, test
-    labels stored there. The test set of a dataset and split does not depend on the train
-    count, so the labels of every train count in the file are accepted (older runs stored the
-    labels of some train counts in shuffled order).
-    """
-    with open(reference_json, 'r') as f:
-        reference = json.load(f)
-
-    if str(train_count) not in reference:
-        raise RuntimeError(
-            f"train_count={train_count} is not in {reference_json} (has: {sorted(reference, key=int)}). "
-            "The train split is not matched to the reference run."
-        )
-
-    stored = [
-        battery['test_labels']
-        for experiment in reference.values()
-        for battery in experiment.get('batteries', {}).values()
-        if battery.get('test_labels') is not None
-    ]
-    if not any(np.array_equal(labels, y_test) for labels in stored):
-        raise RuntimeError(
-            f"Test labels ({len(y_test)} cells) differ from every test-label set stored in {reference_json}. "
-            "The test split is not matched to the reference run."
-        )
-    print(f"Matched to {reference_json}: train_count={train_count} present, test labels identical ({len(y_test)} cells).")
-
-
-def split_fingerprint(train_cells, val_cells, test_cells):
-    """Short hash of the cell names of each split, in order."""
-    def digest(cells):
-        return hashlib.sha256("\n".join(map(str, cells)).encode()).hexdigest()[:16]
-    return f"train={digest(train_cells)} ({len(train_cells)}) val={digest(val_cells)} ({len(val_cells)}) test={digest(test_cells)} ({len(test_cells)})"
-
-
 def run_pipeline(scbert_model, dataset_path, dataset_id, data_dict, results_dir, batch_size = 16, parent_run=None, device="cuda",
                  lr_frozen=1e-3, lr_finetune_head=1e-3, lr_finetune_all=1e-4, lr_full=1e-4, train_count=None, seed=42, is_all=False,
-                 split_strategy='random', test_replicate=None, reference_json=None, dry_run=False):
+                 split_strategy='random', test_replicate=None, reference_json=None, dry_run=False, full_finetune=False):
 
     pipeline_start_time = time.time()
 
@@ -280,7 +245,8 @@ def run_pipeline(scbert_model, dataset_path, dataset_id, data_dict, results_dir,
         device=device,
         lr=lr_finetune_head,
         batch_size=batch_size,
-        random_state=seed
+        random_state=seed,
+        full_finetune=full_finetune
     )
 
     y_pred_scbert, y_proba_scbert, y_true_scbert = evaluate_scbert(
@@ -297,7 +263,8 @@ def run_pipeline(scbert_model, dataset_path, dataset_id, data_dict, results_dir,
         "lr_frozen": lr_frozen,
         "lr_finetune_head": lr_finetune_head,
         "lr_finetune_all": lr_finetune_all,
-        "lr_full": lr_full
+        "lr_full": lr_full,
+        "full_finetune": full_finetune
     }
 
     #save scBERT predictions
@@ -352,7 +319,12 @@ if __name__ == "__main__":
     parser.add_argument("--embedding_model", choices=["scAra", "scPlantLLM"], default="scAra",
                         help="Backbone that is fine-tuned. scPlantLLM: --ckpt_path is the released scPlantLLM checkpoint and "
                              "the dataset paths are its input matrices (data/scAra_Leaf/test/scplantllm).")
+    parser.add_argument("--full_finetune", action='store_true',
+                        help="scAra only: update every parameter of the backbone during fine-tuning. Default: second-to-last "
+                             "Performer layer, final LayerNorm and head, as in evaluate.finetune.")
     args = parser.parse_args()
+    if args.full_finetune and args.embedding_model != "scAra":
+        parser.error("--full_finetune is implemented for --embedding_model scAra only")
 
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)
@@ -416,6 +388,7 @@ if __name__ == "__main__":
                 test_replicate=args.test_replicate,
                 reference_json=args.reference_json,
                 dry_run=args.dry_run,
+                full_finetune=args.full_finetune,
             )
         except ValueError as e:
             if "remain after test split" in str(e):

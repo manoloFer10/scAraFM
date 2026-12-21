@@ -239,18 +239,24 @@ class CosineAnnealingWarmupRestarts(_LRScheduler):
             param_group['lr'] = lr
 
 
-def train_scbert_classifier(scbert, X_train, y_train, X_val, y_val, batch_size = 16, device="cuda", lr=1e-3, epochs=100, gradient_accumulation=60, ckpt_dir='./checkpoints', random_state=42):
+def train_scbert_classifier(scbert, X_train, y_train, X_val, y_val, batch_size = 16, device="cuda", lr=1e-3, epochs=100, gradient_accumulation=60, ckpt_dir='./checkpoints', random_state=42, full_finetune=False):
     """
     Train a SCBERT classifier.
     scbert: pretrained SCBERT model
     X_train: AnnData object with training data
+    full_finetune: False (default) updates the second-to-last Performer layer, the final LayerNorm and the
+        head, the rest of the backbone stays frozen. True updates every parameter of the backbone.
     """
     #Data setup
     train_loader = scbert_dataloader(scbert, X_train, y_train, batch_size, random_state)
     val_loader = scbert_dataloader(scbert, X_val, y_val, batch_size, random_state)
     
     #Model setup
-    if hasattr(scbert, 'set_finetune_trainable'):
+    if full_finetune:
+        for param in scbert.parameters():
+            param.requires_grad = True
+        print(f"Full fine-tuning: all {sum(p.numel() for p in scbert.parameters()):,} backbone parameters are trainable.")
+    elif hasattr(scbert, 'set_finetune_trainable'):
         scbert.set_finetune_trainable()
     else:
         for param in scbert.parameters():
@@ -640,12 +646,15 @@ class Ensemble:
 
 
 
-def train_ensemble(ensemble_model_fn, X_train, y_train, do_grid_search_cv=False, random_state=42, params=None):
+def train_ensemble(ensemble_model_fn, X_train, y_train, do_grid_search_cv=False, random_state=42, params=None, block_dims=1):
     """
     train an ensemble of models on each embedding dimension, X_train.shape[2].
     If grid search is enabled, it's performed only on the first dimension to find
     the best hyperparameters, which are then reused for all other dimensions to save time.
-    """ 
+    block_dims: dimensions read from X_train into RAM at a time (1: one dimension per classifier).
+    On a memmap larger than the page cache each read goes through the whole file; a block of
+    dimensions reads it once per block. The classifiers and their inputs are the same.
+    """
     dimensions = X_train.shape[2]
     classifiers = []
     best_params = params
@@ -666,7 +675,12 @@ def train_ensemble(ensemble_model_fn, X_train, y_train, do_grid_search_cv=False,
     #             best_params = {k: params[k] for k in param_grid_keys if k in params}
         
     for dim in tqdm(range(dimensions), total=dimensions, desc=f"Training ensemble classifiers for: {ensemble_model_fn.__name__}"):
-        dimension_data = X_train[:, :, dim]
+        if block_dims > 1:
+            if dim % block_dims == 0:
+                block = np.array(X_train[:, :, dim:dim + block_dims])  # one read of the file per block
+            dimension_data = block[:, :, dim % block_dims]
+        else:
+            dimension_data = X_train[:, :, dim]
         # use best_params if found, and disable grid search for the actual training loop
         model = ensemble_model_fn(dimension_data, y_train, do_grid_search_cv=do_grid_search_cv, random_state=random_state, params=best_params)
         classifiers.append((f'{ensemble_model_fn.__name__}_dim_{dim}', model))
@@ -734,15 +748,15 @@ def train_model_with_dimensionality_reduction(model_fn, X_train, y_train, target
     
 
 class ModelBattery:
-    def __init__(self, inputs, labels, mode, do_grid_search_cv=False, random_state=42, params_dict=None):
+    def __init__(self, inputs, labels, mode, do_grid_search_cv=False, random_state=42, params_dict=None, ensemble_block_dims=1):
         if params_dict is None:
             params_dict = {}
 
         if mode == 'per_gene':
             models = {
-                'ensemble_logreg': train_ensemble(train_logreg, inputs, labels, do_grid_search_cv=do_grid_search_cv, random_state=random_state, params=params_dict.get('logreg')),
-                'ensemble_xgboost': train_ensemble(train_xgboost, inputs, labels, do_grid_search_cv=do_grid_search_cv, random_state=random_state, params=params_dict.get('xgboost')),
-                'ensemble_mlp': train_ensemble(train_mlp_classifier, inputs, labels, do_grid_search_cv=do_grid_search_cv, random_state=random_state, params=params_dict.get('mlp')),
+                'ensemble_logreg': train_ensemble(train_logreg, inputs, labels, do_grid_search_cv=do_grid_search_cv, random_state=random_state, params=params_dict.get('logreg'), block_dims=ensemble_block_dims),
+                'ensemble_xgboost': train_ensemble(train_xgboost, inputs, labels, do_grid_search_cv=do_grid_search_cv, random_state=random_state, params=params_dict.get('xgboost'), block_dims=ensemble_block_dims),
+                'ensemble_mlp': train_ensemble(train_mlp_classifier, inputs, labels, do_grid_search_cv=do_grid_search_cv, random_state=random_state, params=params_dict.get('mlp'), block_dims=ensemble_block_dims),
                 'PCA_1_logreg': train_model_with_dimensionality_reduction(train_logreg, inputs, labels, target_dim=1, do_grid_search_cv=do_grid_search_cv, random_state=random_state),
                 'PCA_2_logreg': train_model_with_dimensionality_reduction(train_logreg, inputs, labels, target_dim=2, do_grid_search_cv=do_grid_search_cv, random_state=random_state),
                 'PCA_3_logreg': train_model_with_dimensionality_reduction(train_logreg, inputs, labels, target_dim=3, do_grid_search_cv=do_grid_search_cv, random_state=random_state),
