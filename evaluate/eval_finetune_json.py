@@ -11,6 +11,8 @@ Error bars: every ``<metric>_ci95`` is a 95% CI half-width from N_BOOTSTRAP boot
 resamples of the test cells (CI95_Z x the standard deviation of the resampled metric
 values, see ``bootstrap_metrics``). A dataset evaluated leave-one-replicate-out has one
 JSON per held-out replicate; ``load_all_results`` averages them (``average_folds``).
+Two models scored on the same test cells are compared with ``paired_bootstrap_difference``
+(same resamples for both) and ``paired_bootstrap_pvalue``.
 """
 
 import glob
@@ -97,7 +99,11 @@ def bootstrap_metrics(y_true: list, y_pred: list, n_bootstrap: int = N_BOOTSTRAP
 
     rng = np.random.RandomState(random_state)
     cm = rng.multinomial(n, counts / n, size=n_bootstrap).reshape(n_bootstrap, k, k).astype(float)
+    return _metrics_from_confusion(cm, n)
 
+
+def _metrics_from_confusion(cm: np.ndarray, n: int) -> dict:
+    """Metrics of :func:`bootstrap_metrics` from a stack of confusion matrices (resample, true, predicted)."""
     tp = np.einsum("bii->bi", cm)
     support = cm.sum(axis=2)    # true cells per class
     predicted = cm.sum(axis=1)  # predicted cells per class
@@ -115,6 +121,57 @@ def bootstrap_metrics(y_true: list, y_pred: list, n_bootstrap: int = N_BOOTSTRAP
         "f1_weighted": (support * f1).sum(axis=1) / n,
         "aucroc": aucroc,
     }
+
+
+def paired_bootstrap_difference(
+    y_true: list,
+    y_pred_a: list,
+    y_pred_b: list,
+    metric: str = "aucroc",
+    n_bootstrap: int = N_BOOTSTRAP,
+    random_state: int = 42,
+) -> np.ndarray:
+    """Metric of model A minus metric of model B over ``n_bootstrap`` paired resamples.
+
+    Both models must be scored on the same test cells in the same order. Each resample draws
+    ``len(y_true)`` cells with replacement and scores both models on those same cells; as in
+    :func:`bootstrap_metrics`, this is drawn as multinomial counts of the
+    (true, predicted A, predicted B) triples. Same metric conventions as :func:`bootstrap_metrics`.
+
+    Returns an array of ``n_bootstrap`` differences (NaN where the metric is undefined).
+    """
+    y_true = np.asarray(y_true)
+    y_pred_a = np.asarray(y_pred_a)
+    y_pred_b = np.asarray(y_pred_b)
+    n = len(y_true)
+    if not (len(y_pred_a) == len(y_pred_b) == n):
+        raise ValueError(f"Length mismatch: y_true={n}, A={len(y_pred_a)}, B={len(y_pred_b)}")
+    classes, codes = np.unique(np.concatenate([y_true, y_pred_a, y_pred_b]), return_inverse=True)
+    k = len(classes)
+    t, a, b = codes[:n], codes[n:2 * n], codes[2 * n:]
+    counts = np.bincount((t * k + a) * k + b, minlength=k ** 3)
+
+    rng = np.random.RandomState(random_state)
+    draws = rng.multinomial(n, counts / n, size=n_bootstrap).reshape(n_bootstrap, k, k, k).astype(float)
+    metric_a = _metrics_from_confusion(draws.sum(axis=3), n)[metric]
+    metric_b = _metrics_from_confusion(draws.sum(axis=2), n)[metric]
+    return metric_a - metric_b
+
+
+def paired_bootstrap_pvalue(differences: np.ndarray) -> float:
+    """Two-sided percentile p-value of a bootstrap distribution of differences against 0.
+
+    ``p = min(1, 2 * min((1 + #{d <= 0}) / (B + 1), (1 + #{d >= 0}) / (B + 1)))`` over the
+    ``B`` finite differences.
+    """
+    d = np.asarray(differences, dtype=float)
+    d = d[np.isfinite(d)]
+    b = len(d)
+    if b == 0:
+        return np.nan
+    low = (1 + np.sum(d <= 0)) / (b + 1)
+    high = (1 + np.sum(d >= 0)) / (b + 1)
+    return float(min(1.0, 2 * min(low, high)))
 
 
 def _bootstrap_std(values: np.ndarray) -> float:
