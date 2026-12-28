@@ -691,11 +691,54 @@ def train_ensemble(ensemble_model_fn, X_train, y_train, do_grid_search_cv=False,
     return ensemble
 
 
-def train_model_with_dimensionality_reduction(model_fn, X_train, y_train, target_dim=50, do_grid_search_cv=False, random_state=42, batch_size=500):
+def fit_pca_chunked(X_train, sample_indices, target_dim, chunk_cells):
+    """
+    PCA of the per-gene rows of the cells `sample_indices` of X_train (n_cells, n_genes, n_dims),
+    computed as scikit-learn's "covariance_eigh" solver does (C = X.T X - n mean mean.T, then
+    eigendecomposition), with the sums accumulated in float64 over `chunk_cells` cells at a time
+    instead of holding all the sampled rows in memory (10,000 cells x 4,054 genes x 512 dims in
+    float32 = 83 GB). Returns a fitted sklearn PCA (float32 attributes, as when fitted on float32 rows).
+    """
+    from sklearn.utils.extmath import svd_flip
+    n_genes, n_dims = X_train.shape[1], X_train.shape[2]
+    row_sum = np.zeros(n_dims, dtype=np.float64)
+    gram = np.zeros((n_dims, n_dims), dtype=np.float64)
+    for start in range(0, len(sample_indices), chunk_cells):
+        chunk_idx = sample_indices[start:start + chunk_cells]
+        rows = np.empty((len(chunk_idx) * n_genes, n_dims), dtype=np.float64)
+        for i, idx in enumerate(chunk_idx):
+            rows[i * n_genes : (i + 1) * n_genes] = X_train[idx]
+        row_sum += rows.sum(axis=0)
+        gram += rows.T @ rows
+        del rows
+    n_rows = len(sample_indices) * n_genes
+    mean = row_sum / n_rows
+    cov = (gram - n_rows * np.outer(mean, mean)) / (n_rows - 1)
+    eigenvals, eigenvecs = np.linalg.eigh(cov)
+    eigenvals, eigenvecs = eigenvals[::-1].copy(), eigenvecs[:, ::-1]
+    eigenvals[eigenvals < 0.0] = 0.0
+    _, Vt = svd_flip(None, eigenvecs.T.copy(), u_based_decision=False)
+
+    pca = PCA(n_components=target_dim, svd_solver='covariance_eigh')
+    pca.n_features_in_ = n_dims
+    pca.n_samples_ = n_rows
+    pca.n_components_ = target_dim
+    pca.mean_ = mean.astype(np.float32)
+    pca.components_ = Vt[:target_dim].astype(np.float32)
+    pca.explained_variance_ = eigenvals[:target_dim].astype(np.float32)
+    pca.explained_variance_ratio_ = (eigenvals[:target_dim] / eigenvals.sum()).astype(np.float32)
+    pca.singular_values_ = np.sqrt(eigenvals[:target_dim] * (n_rows - 1)).astype(np.float32)
+    pca.noise_variance_ = np.float32(eigenvals[target_dim:].mean()) if target_dim < min(n_dims, n_rows) else 0.0
+    return pca
+
+
+def train_model_with_dimensionality_reduction(model_fn, X_train, y_train, target_dim=50, do_grid_search_cv=False, random_state=42, batch_size=500, pca_chunk_cells=0):
     """
     Train a model after reducing the dimensionality of the input data using PCA.
     Loads data in batches to avoid OOM issues.
     Fits PCA on a manageable stratified subset of the data due to memory constraints.
+    pca_chunk_cells > 0: the PCA of the same subset is fitted by `fit_pca_chunked`, reading that many
+    cells at a time (default 0: sklearn PCA on all the subset rows held in memory at once).
     """
     n_samples, n_genes, n_dims = X_train.shape
 
@@ -721,14 +764,17 @@ def train_model_with_dimensionality_reduction(model_fn, X_train, y_train, target
         sample_indices = np.arange(n_samples) 
     #np.random.choice(n_samples, max_pca_samples, replace=False)
     
-    # Load only the sample for PCA fitting
-    X_sample = np.empty((max_pca_samples * n_genes, n_dims), dtype=np.float32)
-    for i, idx in enumerate(sample_indices):
-        X_sample[i * n_genes : (i + 1) * n_genes] = X_train[idx]
-    
-    pca = PCA(n_components=target_dim)
-    pca.fit(X_sample)
-    del X_sample
+    if pca_chunk_cells > 0:
+        pca = fit_pca_chunked(X_train, sample_indices, target_dim, pca_chunk_cells)
+    else:
+        # Load only the sample for PCA fitting
+        X_sample = np.empty((max_pca_samples * n_genes, n_dims), dtype=np.float32)
+        for i, idx in enumerate(sample_indices):
+            X_sample[i * n_genes : (i + 1) * n_genes] = X_train[idx]
+
+        pca = PCA(n_components=target_dim)
+        pca.fit(X_sample)
+        del X_sample
     
     # Second pass: transform all data in batches
     X_train_final = np.empty((n_samples, n_genes * target_dim), dtype=np.float32)
@@ -748,7 +794,7 @@ def train_model_with_dimensionality_reduction(model_fn, X_train, y_train, target
     
 
 class ModelBattery:
-    def __init__(self, inputs, labels, mode, do_grid_search_cv=False, random_state=42, params_dict=None, ensemble_block_dims=1):
+    def __init__(self, inputs, labels, mode, do_grid_search_cv=False, random_state=42, params_dict=None, ensemble_block_dims=1, pca_chunk_cells=0):
         if params_dict is None:
             params_dict = {}
 
@@ -757,15 +803,15 @@ class ModelBattery:
                 'ensemble_logreg': train_ensemble(train_logreg, inputs, labels, do_grid_search_cv=do_grid_search_cv, random_state=random_state, params=params_dict.get('logreg'), block_dims=ensemble_block_dims),
                 'ensemble_xgboost': train_ensemble(train_xgboost, inputs, labels, do_grid_search_cv=do_grid_search_cv, random_state=random_state, params=params_dict.get('xgboost'), block_dims=ensemble_block_dims),
                 'ensemble_mlp': train_ensemble(train_mlp_classifier, inputs, labels, do_grid_search_cv=do_grid_search_cv, random_state=random_state, params=params_dict.get('mlp'), block_dims=ensemble_block_dims),
-                'PCA_1_logreg': train_model_with_dimensionality_reduction(train_logreg, inputs, labels, target_dim=1, do_grid_search_cv=do_grid_search_cv, random_state=random_state),
-                'PCA_2_logreg': train_model_with_dimensionality_reduction(train_logreg, inputs, labels, target_dim=2, do_grid_search_cv=do_grid_search_cv, random_state=random_state),
-                'PCA_3_logreg': train_model_with_dimensionality_reduction(train_logreg, inputs, labels, target_dim=3, do_grid_search_cv=do_grid_search_cv, random_state=random_state),
-                'PCA_1_xgboost': train_model_with_dimensionality_reduction(train_xgboost, inputs, labels, target_dim=1, do_grid_search_cv=do_grid_search_cv, random_state=random_state),
-                'PCA_2_xgboost': train_model_with_dimensionality_reduction(train_xgboost, inputs, labels, target_dim=2, do_grid_search_cv=do_grid_search_cv, random_state=random_state),
-                'PCA_3_xgboost': train_model_with_dimensionality_reduction(train_xgboost, inputs, labels, target_dim=3, do_grid_search_cv=do_grid_search_cv, random_state=random_state),
-                'PCA_1_mlp': train_model_with_dimensionality_reduction(train_mlp_classifier, inputs, labels, target_dim=1, do_grid_search_cv=do_grid_search_cv, random_state=random_state),
-                'PCA_2_mlp': train_model_with_dimensionality_reduction(train_mlp_classifier, inputs, labels, target_dim=2, do_grid_search_cv=do_grid_search_cv, random_state=random_state),
-                'PCA_3_mlp': train_model_with_dimensionality_reduction(train_mlp_classifier, inputs, labels, target_dim=3, do_grid_search_cv=do_grid_search_cv, random_state=random_state),
+                'PCA_1_logreg': train_model_with_dimensionality_reduction(train_logreg, inputs, labels, target_dim=1, do_grid_search_cv=do_grid_search_cv, random_state=random_state, pca_chunk_cells=pca_chunk_cells),
+                'PCA_2_logreg': train_model_with_dimensionality_reduction(train_logreg, inputs, labels, target_dim=2, do_grid_search_cv=do_grid_search_cv, random_state=random_state, pca_chunk_cells=pca_chunk_cells),
+                'PCA_3_logreg': train_model_with_dimensionality_reduction(train_logreg, inputs, labels, target_dim=3, do_grid_search_cv=do_grid_search_cv, random_state=random_state, pca_chunk_cells=pca_chunk_cells),
+                'PCA_1_xgboost': train_model_with_dimensionality_reduction(train_xgboost, inputs, labels, target_dim=1, do_grid_search_cv=do_grid_search_cv, random_state=random_state, pca_chunk_cells=pca_chunk_cells),
+                'PCA_2_xgboost': train_model_with_dimensionality_reduction(train_xgboost, inputs, labels, target_dim=2, do_grid_search_cv=do_grid_search_cv, random_state=random_state, pca_chunk_cells=pca_chunk_cells),
+                'PCA_3_xgboost': train_model_with_dimensionality_reduction(train_xgboost, inputs, labels, target_dim=3, do_grid_search_cv=do_grid_search_cv, random_state=random_state, pca_chunk_cells=pca_chunk_cells),
+                'PCA_1_mlp': train_model_with_dimensionality_reduction(train_mlp_classifier, inputs, labels, target_dim=1, do_grid_search_cv=do_grid_search_cv, random_state=random_state, pca_chunk_cells=pca_chunk_cells),
+                'PCA_2_mlp': train_model_with_dimensionality_reduction(train_mlp_classifier, inputs, labels, target_dim=2, do_grid_search_cv=do_grid_search_cv, random_state=random_state, pca_chunk_cells=pca_chunk_cells),
+                'PCA_3_mlp': train_model_with_dimensionality_reduction(train_mlp_classifier, inputs, labels, target_dim=3, do_grid_search_cv=do_grid_search_cv, random_state=random_state, pca_chunk_cells=pca_chunk_cells),
             }
         if mode == 'cls':
             models = {

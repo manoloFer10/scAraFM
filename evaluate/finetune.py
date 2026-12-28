@@ -377,14 +377,16 @@ def subset_genes_memmap(source_mmap, gene_indices, cache_dir='cache'):
 def run_pipeline(scbert_model, dataset_path, dataset_id, data_dict, results_dir, batch_size = 16, parent_run=None, device="cuda",
                  lr_frozen=1e-3, lr_finetune_head=1e-3, lr_finetune_all=1e-4, lr_full=1e-4, train_count=None, seed=42, do_grid_search_cv=False, is_all=False,
                  split_strategy='random', test_replicate=None, stages=STAGES, raw_params=None, reference_json=None,
-                 ensemble_block_dims=1):
+                 ensemble_block_dims=1, pca_chunk_cells=0):
     """`stages`: the stages to run (default: all of `STAGES`). Without 'raw', the per-gene ensemble
     takes the hyperparameters that the raw battery would have supplied from `raw_params`
     ({'logreg': …, 'xgboost': …, 'mlp': …}) and, for the models missing there, from the raw
     battery of the same train count in `reference_json`. `reference_json`: results of a
     full-pipeline run of the same dataset and split; the run stops before any training unless
     its train count and test labels match that file. `ensemble_block_dims`: embedding dimensions
-    the per-gene ensemble reads into RAM at a time (`evaluate.utils.train_ensemble`)."""
+    the per-gene ensemble reads into RAM at a time (`evaluate.utils.train_ensemble`).
+    `pca_chunk_cells`: > 0 fits the PCA of the per-gene PCA classifiers over that many cells at a
+    time (`evaluate.utils.fit_pca_chunked`); 0 keeps sklearn PCA on the whole sample in memory."""
 
     temp_files_to_cleanup = []
     pipeline_start_time = time.time()
@@ -660,7 +662,7 @@ def run_pipeline(scbert_model, dataset_path, dataset_id, data_dict, results_dir,
     # 3. Train Per Gene battery
     if 'per_gene' in stages:
         start = time.time()
-        battery_embeddings_per_gene = ModelBattery(X_train_emb_per_gene, y_train, mode='per_gene', do_grid_search_cv=do_grid_search_cv, random_state=seed, params_dict=best_params_raw, ensemble_block_dims=ensemble_block_dims)
+        battery_embeddings_per_gene = ModelBattery(X_train_emb_per_gene, y_train, mode='per_gene', do_grid_search_cv=do_grid_search_cv, random_state=seed, params_dict=best_params_raw, ensemble_block_dims=ensemble_block_dims, pca_chunk_cells=pca_chunk_cells)
         results_embeddings_per_gene = battery_embeddings_per_gene.predict(X_test_emb_per_gene)
         probas_embeddings_per_gene = battery_embeddings_per_gene.predict_proba(X_test_emb_per_gene)
         #battery_embeddings_per_gene.test_samples = X_test_emb_per_gene
@@ -812,6 +814,10 @@ if __name__ == "__main__":
                         help="Embedding dimensions the per-gene ensemble reads into RAM at a time (default 1: one per "
                              "classifier). Same classifiers; with a per-gene array larger than the page cache, the file "
                              "is read once per block instead of once per dimension.")
+    parser.add_argument("--pca_chunk_cells", type=int, default=0,
+                        help="> 0: the PCA of the per-gene PCA classifiers (same sampled cells) is computed from its "
+                             "covariance accumulated over this many cells at a time, instead of holding all the sampled "
+                             "rows in RAM (83 GB for 10,000 cells of 4,054 genes x 512 dims). Default 0: sklearn PCA.")
     args = parser.parse_args()
     if args.embedding_model != "scAra" and not set(args.stages) <= {"cls", "per_gene", "WM"}:
         parser.error(f"--embedding_model {args.embedding_model} runs --stages cls per_gene WM only")
@@ -921,6 +927,7 @@ if __name__ == "__main__":
                 raw_params=args.raw_params,
                 reference_json=args.reference_json,
                 ensemble_block_dims=args.ensemble_block_dims,
+                pca_chunk_cells=args.pca_chunk_cells,
             )
         except ValueError as e:
             if "remain after test split" in str(e):
